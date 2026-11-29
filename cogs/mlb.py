@@ -3242,10 +3242,20 @@ class MLBSlash(commands.Cog):
         return await self.player_autocomplete(interaction, current)
 
     @savant.command(name="spraychart", description="Show a batter's batted-ball spray chart from Baseball Savant")
-    @app_commands.describe(player="Batter name", year="Season year (default: current season), or 'career' for all seasons")
-    async def spraychart_command(self, interaction: discord.Interaction, player: str, year: str = None):
+    @app_commands.describe(
+        player="Batter name",
+        year="Season year (default: current season), or 'career' for all seasons",
+        stadium="Draw the field as this team's ballpark (default: the batter's current home park)",
+    )
+    async def spraychart_command(self, interaction: discord.Interaction, player: str, year: str = None, stadium: str = None):
         await interaction.response.defer()
-        data = await self.bot.mlb_client.get_spray_chart_data(player, year=year)
+        field_info = None
+        if stadium:
+            field_info = await self.bot.mlb_client.get_team_field_info(stadium)
+            if not field_info:
+                await interaction.followup.send(f"Couldn't find a ballpark for **{stadium}**.")
+                return
+        data = await self.bot.mlb_client.get_spray_chart_data(player, year=year, field_info=field_info)
         if not data:
             msg = f"No spray data found for **{player}**"
             msg += f" in {year}." if year and year.strip().lower() != 'career' else "."
@@ -3269,6 +3279,11 @@ class MLBSlash(commands.Cog):
     @spraychart_command.autocomplete('player')
     async def spraychart_player_autocomplete(self, interaction: discord.Interaction, current: str):
         return await self.player_autocomplete(interaction, current)
+
+    @spraychart_command.autocomplete('stadium')
+    async def spraychart_stadium_autocomplete(self, interaction: discord.Interaction, current: str):
+        choices = await self.team_autocomplete(interaction, current)
+        return [c for c in choices if c.value != 'all']
 
     @mlb.command(name="homeruns", description="Get home runs across the league today")
     @app_commands.describe(
