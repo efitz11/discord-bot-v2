@@ -3056,6 +3056,22 @@ class MLBClient:
             return None
         return {'venue_id': venue_id, 'venue_name': venue.get('name'), 'field_info': field_info}
 
+    async def get_team_field_info(self, team_query: str) -> Optional[dict]:
+        """Look up an MLB team's home venue and its real outfield dimensions."""
+        team_id = await self.get_team_id(team_query)
+        if not team_id:
+            return None
+        session = await self.get_session()
+        async with session.get(f"{self.BASE_URL}/teams/{team_id}") as resp:
+            if resp.status != 200:
+                return None
+            data = await resp.json()
+        teams = data.get('teams', [])
+        venue_id = teams[0].get('venue', {}).get('id') if teams else None
+        if not venue_id:
+            return None
+        return await self.get_venue_field_info(venue_id)
+
     async def get_player_home_field_info(self, player_id) -> Optional[dict]:
         """Look up a player's current team's home venue and its real outfield dimensions."""
         session = await self.get_session()
@@ -3083,10 +3099,12 @@ class MLBClient:
 
         return await self.get_venue_field_info(venue_id)
 
-    async def get_spray_chart_data(self, player_id_or_name: str, year: str = None) -> Optional[dict]:
+    async def get_spray_chart_data(self, player_id_or_name: str, year: str = None, field_info: dict = None) -> Optional[dict]:
         """Fetch a batter's batted-ball spray data from Baseball Savant.
 
         Defaults to the current season; pass year='career' for all seasons.
+        The field is drawn in the player's current home park unless `field_info` (from
+        get_team_field_info / get_venue_field_info) supplies a different one.
         """
         resolved = await self.resolve_player(player_id_or_name)
         if not resolved:
@@ -3112,7 +3130,8 @@ class MLBClient:
             if not events:
                 return None
 
-        field_info = await self.get_player_home_field_info(player_id)
+        if field_info is None:
+            field_info = await self.get_player_home_field_info(player_id)
 
         return {
             'player_name': player_name,
