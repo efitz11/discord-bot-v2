@@ -1,0 +1,214 @@
+"""/quiz — Sporcle-style list guessing games. Paste a list, the channel guesses, the bot fills in the board."""
+import asyncio
+import json
+import os
+
+import discord
+from discord import app_commands
+from discord.ext import commands
+
+from core.quiz import EMBED_LIMIT, ParseError, Quiz, parse_list
+
+_STATE_DIR = os.getenv("STATE_DIR", ".")
+QUIZ_STATE_FILE = os.path.join(_STATE_DIR, "quiz_state.json")
+MAX_GUESS_LEN = 60          # longer messages are chat, not guesses
+BOARD_EDIT_DELAY = 1.0      # seconds; batches rapid guesses into one edit
+EMBED_COLOR = 0xAB0003
+
+
+class QuizModal(discord.ui.Modal, title="New list quiz"):
+    quiz_title = discord.ui.TextInput(
+        label="Title", placeholder="Nationals 1st-round picks", max_length=200)
+    answers = discord.ui.TextInput(
+        label="Answers, one per line (label: answer | alias)",
+        style=discord.TextStyle.paragraph,
+        placeholder="2005: Ryan Zimmerman\n2006: Chris Marrero\n2009: Stephen Strasburg | Stras",
+        max_length=4000)
+
+    def __init__(self, cog: "QuizCog"):
+        super().__init__()
+        self.cog = cog
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.cog.start_quiz(interaction, str(self.quiz_title), str(self.answers))
+
+
+class QuizCog(commands.Cog):
+    quiz = app_commands.Group(name="quiz", description="Sporcle-style list guessing games")
+
+    def __init__(self, bot):
+        self.bot = bot
+        self.quizzes: dict[int, Quiz] = {}          # channel id -> quiz
+        self._pending_edits: dict[int, asyncio.Task] = {}
+        self._load_state()
+
+    # ── persistence ─────────────────────────────────────
+
+    def _load_state(self):
+        try:
+            with open(QUIZ_STATE_FILE) as f:
+                data = json.load(f)
+            self.quizzes = {int(cid): Quiz.from_dict(q) for cid, q in data.items()}
+        except (FileNotFoundError, json.JSONDecodeError, KeyError, TypeError):
+            self.quizzes = {}
+
+    def _save_state(self):
+        tmp = QUIZ_STATE_FILE + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump({str(cid): q.to_dict() for cid, q in self.quizzes.items()}, f)
+            os.replace(tmp, QUIZ_STATE_FILE)
+        except Exception as e:
+            print(f"[quiz] failed to save state: {e}")
+
+    # ── board ───────────────────────────────────────────
+
+    def _embed(self, q: Quiz, reveal: bool = False) -> discord.Embed:
+        status = "Final" if reveal or q.done else "Type your guesses in the channel"
+        embed = discord.Embed(title=q.title, description=q.render(reveal=reveal), color=EMBED_COLOR)
+        embed.set_footer(text=f"{q.progress()} found · {status}")
+        return embed
+
+    async def _edit_board(self, channel_id: int, reveal: bool = False):
+        q = self.quizzes.get(channel_id)
+        if not q or not q.board_message_id:
+            return
+        channel = self.bot.get_channel(channel_id)
+        if channel is None:
+            return
+        try:
+            msg = channel.get_partial_message(q.board_message_id)
+            await msg.edit(embed=self._embed(q, reveal=reveal))
+        except discord.HTTPException as e:
+            print(f"[quiz] board edit failed: {e}")
+
+    def _schedule_edit(self, channel_id: int):
+        """Coalesce bursts of correct guesses into a single board edit."""
+        if channel_id in self._pending_edits:
+            return
+
+        async def _later():
+            await asyncio.sleep(BOARD_EDIT_DELAY)
+            self._pending_edits.pop(channel_id, None)
+            await self._edit_board(channel_id)
+
+        self._pending_edits[channel_id] = asyncio.create_task(_later())
+
+    # ── commands ────────────────────────────────────────
+
+    @quiz.command(name="new", description="Start a list quiz in this channel by pasting the answers")
+    async def quiz_new(self, interaction: discord.Interaction):
+        if interaction.channel_id in self.quizzes:
+            await interaction.response.send_message(
+                "There's already a quiz running here — `/quiz end` it first.", ephemeral=True)
+            return
+        await interaction.response.send_modal(QuizModal(self))
+
+    async def start_quiz(self, interaction: discord.Interaction, title: str, text: str):
+        cid = interaction.channel_id
+        if cid in self.quizzes:
+            await interaction.response.send_message("Someone else just started a quiz here.", ephemeral=True)
+            return
+        try:
+            slots = parse_list(text)
+        except ParseError as e:
+            await interaction.response.send_message(f"Couldn't read that list: {e}", ephemeral=True)
+            return
+        q = Quiz(title=title.strip(), slots=slots, starter_id=interaction.user.id)
+        if q.max_render_len() > EMBED_LIMIT:
+            await interaction.response.send_message(
+                f"That list is too long to fit on one board ({len(slots)} entries). Try fewer entries "
+                "or shorter labels.", ephemeral=True)
+            return
+
+        await interaction.response.send_message(embed=self._embed(q))
+        msg = await interaction.original_response()
+        q.board_message_id = msg.id
+        self.quizzes[cid] = q
+        self._save_state()
+
+    @quiz.command(name="end", description="End the quiz in this channel and reveal the answers")
+    async def quiz_end(self, interaction: discord.Interaction):
+        q = self.quizzes.get(interaction.channel_id)
+        if not q:
+            await interaction.response.send_message("No quiz running in this channel.", ephemeral=True)
+            return
+        if interaction.user.id != q.starter_id and not interaction.permissions.manage_messages:
+            await interaction.response.send_message(
+                f"Only <@{q.starter_id}> (who started it) or a mod can end this quiz.", ephemeral=True)
+            return
+        await interaction.response.send_message(
+            self._results_text(q, gave_up=True), allowed_mentions=discord.AllowedMentions.none())
+        await self._finish(interaction.channel_id)
+
+    @quiz.command(name="board", description="Repost the quiz board at the bottom of the channel")
+    async def quiz_board(self, interaction: discord.Interaction):
+        q = self.quizzes.get(interaction.channel_id)
+        if not q:
+            await interaction.response.send_message("No quiz running in this channel.", ephemeral=True)
+            return
+        old_id = q.board_message_id
+        await interaction.response.send_message(embed=self._embed(q))
+        q.board_message_id = (await interaction.original_response()).id
+        self._save_state()
+        if old_id:
+            try:
+                await interaction.channel.get_partial_message(old_id).edit(
+                    content="⬇️ Board moved down", embed=None)
+            except discord.HTTPException:
+                pass
+
+    # ── guessing ────────────────────────────────────────
+
+    def _results_text(self, q: Quiz, gave_up: bool) -> str:
+        head = (f"**{q.title}** ended — {q.progress()} found." if gave_up
+                else f"🎉 **{q.title}** complete! All {len(q.slots)} found.")
+        board = q.leaderboard()
+        if not board:
+            return head
+        medals = ["🥇", "🥈", "🥉"]
+        rows = [f"{medals[i] if i < 3 else f'{i + 1}.'} <@{uid}> — {n}" for i, (uid, n) in enumerate(board)]
+        return head + "\n" + "\n".join(rows)
+
+    async def _finish(self, channel_id: int):
+        task = self._pending_edits.pop(channel_id, None)
+        if task:
+            task.cancel()
+        await self._edit_board(channel_id, reveal=True)
+        self.quizzes.pop(channel_id, None)
+        self._save_state()
+
+    @commands.Cog.listener()
+    async def on_message(self, message: discord.Message):
+        if message.author.bot or not message.content:
+            return
+        q = self.quizzes.get(message.channel.id)
+        if not q or len(message.content) > MAX_GUESS_LEN:
+            return
+
+        newly = q.guess(message.content, message.author.id)
+        if not newly:
+            if q.is_ambiguous(message.content):
+                await self._react(message, "❓")
+            return
+
+        self._save_state()
+        await self._react(message, "✅")
+        if q.done:
+            await message.channel.send(
+                self._results_text(q, gave_up=False),
+                allowed_mentions=discord.AllowedMentions.none())
+            await self._finish(message.channel.id)
+        else:
+            self._schedule_edit(message.channel.id)
+
+    @staticmethod
+    async def _react(message: discord.Message, emoji: str):
+        try:
+            await message.add_reaction(emoji)
+        except discord.HTTPException:
+            pass
+
+
+async def setup(bot):
+    await bot.add_cog(QuizCog(bot))

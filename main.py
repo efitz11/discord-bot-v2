@@ -69,6 +69,9 @@ class ModernNatsBot(commands.Bot):
         # Load the /big image-posting command
         await self.load_extension('cogs.images')
 
+        # Load the /quiz Sporcle-style list guessing game
+        await self.load_extension('cogs.quiz')
+
         # Load optional extended commands (weather, etc.) if enabled
         if os.getenv("EXTENDED_COMMANDS", "").lower() in ("1", "true", "yes"):
             await self.load_extension('cogs.extended')
