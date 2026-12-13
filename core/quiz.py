@@ -1,0 +1,198 @@
+"""Sporcle-style list quiz: parsing, answer matching, and board rendering (no Discord I/O)."""
+from __future__ import annotations
+
+import difflib
+import re
+import unicodedata
+from dataclasses import dataclass, field
+
+EMBED_LIMIT = 4096
+FUZZY_MIN_LEN = 5
+FUZZY_RATIO = 0.85
+_SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
+
+
+def normalize(text: str) -> str:
+    """Lowercase, strip accents/punctuation, collapse whitespace."""
+    text = unicodedata.normalize("NFKD", text)
+    text = "".join(c for c in text if not unicodedata.combining(c))
+    text = text.lower().replace("'", "").replace("’", "").replace(".", "")
+    text = re.sub(r"[^a-z0-9]+", " ", text)
+    return " ".join(text.split())
+
+
+def _strip_suffix(norm: str) -> str:
+    parts = norm.split()
+    while len(parts) > 1 and parts[-1] in _SUFFIXES:
+        parts.pop()
+    return " ".join(parts)
+
+
+@dataclass
+class Slot:
+    label: str          # shown on the board, e.g. "2005"
+    answer: str         # display name, e.g. "Ryan Zimmerman"
+    aliases: list[str] = field(default_factory=list)
+
+    @property
+    def key(self) -> str:
+        """Identity of the player: slots with the same key are filled together."""
+        return _strip_suffix(normalize(self.answer))
+
+    def full_keys(self) -> set[str]:
+        keys = {self.key, normalize(self.answer)}
+        keys.update(_strip_suffix(normalize(a)) for a in self.aliases)
+        keys.update(normalize(a) for a in self.aliases)
+        return {k for k in keys if k}
+
+    def last_name_keys(self) -> set[str]:
+        """Last name, plus everything after the first name (e.g. 'de la cruz')."""
+        parts = self.key.split()
+        if len(parts) < 2:
+            return set()
+        return {parts[-1], " ".join(parts[1:])}
+
+
+class ParseError(ValueError):
+    pass
+
+
+def parse_list(text: str) -> list[Slot]:
+    """Parse one answer per line: `label: Answer | alias | alias`. Label is optional."""
+    slots: list[Slot] = []
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    for i, line in enumerate(lines, 1):
+        if ":" in line:
+            label, rest = line.split(":", 1)
+        elif "\t" in line:  # pasted from a spreadsheet
+            label, rest = line.split("\t", 1)
+        else:
+            label, rest = str(i), line
+        names = [n.strip() for n in rest.split("|") if n.strip()]
+        if not names or not normalize(names[0]):
+            raise ParseError(f"Line {i} has no answer: `{line}`")
+        slots.append(Slot(label=label.strip() or str(i), answer=names[0], aliases=names[1:]))
+    if not slots:
+        raise ParseError("The list is empty.")
+    return slots
+
+
+@dataclass
+class Quiz:
+    title: str
+    slots: list[Slot]
+    starter_id: int
+    filled: dict[int, int] = field(default_factory=dict)  # slot index -> user id
+    board_message_id: int | None = None
+
+    # ── matching ─────────────────────────────────────────
+
+    def _unfilled_keys(self) -> set[str]:
+        return {s.key for i, s in enumerate(self.slots) if i not in self.filled}
+
+    def match(self, guess: str) -> set[str]:
+        """Return the player keys a guess refers to (empty if none / ambiguous)."""
+        g = _strip_suffix(normalize(guess))
+        if not g:
+            return set()
+
+        full = {s.key for s in self.slots if g in s.full_keys()}
+        if full:
+            return full
+
+        # Last name only: must point at a single player among those still open,
+        # otherwise fall back to all players with that last name (all already filled → no-op).
+        by_last = {s.key for s in self.slots if g in s.last_name_keys()}
+        if by_last:
+            open_ = by_last & self._unfilled_keys()
+            if len(open_) == 1:
+                return open_
+            return set() if open_ else by_last
+
+        if len(g) < FUZZY_MIN_LEN:
+            return set()
+        best_ratio, best = 0.0, set()
+        for s in self.slots:
+            for k in s.full_keys() | s.last_name_keys():
+                if len(k) < FUZZY_MIN_LEN:
+                    continue
+                r = difflib.SequenceMatcher(None, g, k).ratio()
+                if r > best_ratio:
+                    best_ratio, best = r, {s.key}
+                elif r == best_ratio and r > 0:
+                    best.add(s.key)
+        if best_ratio >= FUZZY_RATIO and len(best) == 1:
+            return best
+        return set()
+
+    def is_ambiguous(self, guess: str) -> bool:
+        """True if the guess is a last name shared by 2+ players still open."""
+        g = _strip_suffix(normalize(guess))
+        if not g or any(g in s.full_keys() for s in self.slots):
+            return False
+        open_ = {s.key for s in self.slots if g in s.last_name_keys()} & self._unfilled_keys()
+        return len(open_) > 1
+
+    def guess(self, text: str, user_id: int) -> list[int]:
+        """Apply a guess; return the slot indices newly filled (all slots for that player)."""
+        keys = self.match(text)
+        newly = [i for i, s in enumerate(self.slots) if s.key in keys and i not in self.filled]
+        for i in newly:
+            self.filled[i] = user_id
+        return newly
+
+    @property
+    def done(self) -> bool:
+        return len(self.filled) == len(self.slots)
+
+    # ── rendering ───────────────────────────────────────
+
+    def progress(self) -> str:
+        return f"{len(self.filled)}/{len(self.slots)}"
+
+    def render(self, reveal: bool = False) -> str:
+        width = max(len(s.label) for s in self.slots)
+        lines = []
+        for i, s in enumerate(self.slots):
+            label = f"`{s.label.rjust(width)}`"
+            if i in self.filled:
+                lines.append(f"{label} **{s.answer}** — <@{self.filled[i]}>")
+            elif reveal:
+                lines.append(f"{label} ❌ *{s.answer}*")
+            else:
+                lines.append(f"{label} ` {'_' * 12} `")
+        return "\n".join(lines)
+
+    def max_render_len(self) -> int:
+        """Length of the board when every slot is filled (worst case for the embed limit)."""
+        width = max(len(s.label) for s in self.slots)
+        fake_mention = len("<@123456789012345678901>")
+        return sum(len(f"`{s.label.rjust(width)}` **{s.answer}** — ") + fake_mention + 1 for s in self.slots)
+
+    def leaderboard(self) -> list[tuple[int, int]]:
+        """[(user_id, count)] sorted by count desc. Duplicate slots count once per player."""
+        counts: dict[int, set[str]] = {}
+        for i, uid in self.filled.items():
+            counts.setdefault(uid, set()).add(self.slots[i].key)
+        return sorted(((u, len(k)) for u, k in counts.items()), key=lambda t: -t[1])
+
+    # ── persistence ─────────────────────────────────────
+
+    def to_dict(self) -> dict:
+        return {
+            "title": self.title,
+            "starter_id": self.starter_id,
+            "board_message_id": self.board_message_id,
+            "slots": [{"label": s.label, "answer": s.answer, "aliases": s.aliases} for s in self.slots],
+            "filled": {str(k): v for k, v in self.filled.items()},
+        }
+
+    @classmethod
+    def from_dict(cls, d: dict) -> "Quiz":
+        return cls(
+            title=d["title"],
+            starter_id=d["starter_id"],
+            board_message_id=d.get("board_message_id"),
+            slots=[Slot(**s) for s in d["slots"]],
+            filled={int(k): v for k, v in d.get("filled", {}).items()},
+        )
