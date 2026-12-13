@@ -100,6 +100,14 @@ class Quiz:
         if full:
             return full
 
+        # Full names (or aliases) also count inside a sentence: "is it ty wigginton lol".
+        # Last names alone don't, since common ones ("rose", "young") would trip on chat.
+        padded = f" {g} "
+        in_sentence = {s.key for s in self.slots
+                       if any(f" {k} " in padded for k in s.full_keys())}
+        if in_sentence:
+            return in_sentence
+
         # Last name only: must point at a single player among those still open,
         # otherwise fall back to all players with that last name (all already filled → no-op).
         by_last = {s.key for s in self.slots if g in s.last_name_keys()}

@@ -11,7 +11,7 @@ from core.quiz import EMBED_LIMIT, ParseError, Quiz, parse_list
 
 _STATE_DIR = os.getenv("STATE_DIR", ".")
 QUIZ_STATE_FILE = os.path.join(_STATE_DIR, "quiz_state.json")
-MAX_GUESS_LEN = 60          # longer messages are chat, not guesses
+MAX_GUESS_LEN = 100         # longer messages are chat, not guesses
 BOARD_EDIT_DELAY = 1.0      # seconds; batches rapid guesses into one edit
 EMBED_COLOR = 0xAB0003
 
