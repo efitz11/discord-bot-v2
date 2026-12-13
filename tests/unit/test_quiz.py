@@ -148,3 +148,11 @@ async def test_completing_quiz_posts_results_and_clears(cog):
     assert edit.await_args.kwargs["embed"].footer.text.startswith("2/2")
     # state persisted and reloads empty
     assert cq.QuizCog(MagicMock()).quizzes == {}
+
+
+def test_full_name_inside_sentence_counts_last_name_does_not():
+    q = make("3B · 000 HR: Ty Wigginton\nRF · 000 HR: Jayson Werth")
+    assert q.guess("Is it fucking Ty Wigginton lol", 1) == [0]
+    assert q.guess("i think it's werth", 1) == []
+    assert q.guess("werth?", 1) == [1]
+    assert q.guess("not tywigginton", 1) == []   # word boundaries respected
