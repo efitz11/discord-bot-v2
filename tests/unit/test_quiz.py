@@ -136,18 +136,40 @@ async def test_on_message_ignores_bots_and_other_channels(cog):
     assert cog.quizzes[5].filled == {}
 
 
-async def test_completing_quiz_posts_results_and_clears(cog):
+async def test_completing_quiz_reposts_board_then_results(cog):
     import cogs.quiz as cq
     await cog.on_message(_msg("soto"))
     last = _msg("Turner")
+    last.channel.get_partial_message.return_value.edit = AsyncMock()
     await cog.on_message(last)
-    last.channel.send.assert_awaited_once()
-    assert "complete" in last.channel.send.call_args.args[0]
+
+    sends = last.channel.send.await_args_list
+    assert len(sends) == 2
+    assert sends[0].kwargs["embed"].footer.text.startswith("2/2")      # final board first
+    assert "complete" in sends[1].args[0]                               # then medals
+    last.channel.get_partial_message.assert_called_with(77)
+    last.channel.get_partial_message.return_value.edit.assert_awaited_with(
+        content="⬇️ Final board below", embed=None)
     assert 5 not in cog.quizzes
-    edit = cog.bot.get_channel.return_value.get_partial_message.return_value.edit
-    assert edit.await_args.kwargs["embed"].footer.text.startswith("2/2")
-    # state persisted and reloads empty
     assert cq.QuizCog(MagicMock()).quizzes == {}
+
+
+async def test_quiz_end_reveals_missed_answers(cog):
+    cog.quizzes[5].starter_id = 300
+    await cog.on_message(_msg("soto"))
+    inter = MagicMock()
+    inter.channel_id = 5
+    inter.user.id = 300
+    inter.channel.id = 5
+    inter.channel.send = AsyncMock()
+    inter.channel.get_partial_message.return_value.edit = AsyncMock()
+    inter.response.send_message = AsyncMock()
+    await cog.quiz_end.callback(cog, inter)
+
+    board = inter.response.send_message.await_args.kwargs["embed"]
+    assert "❌ *Trea Turner*" in board.description
+    assert "ended" in inter.channel.send.await_args.args[0]
+    assert 5 not in cog.quizzes
 
 
 def test_full_name_inside_sentence_counts_last_name_does_not():

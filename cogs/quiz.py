@@ -137,9 +137,7 @@ class QuizCog(commands.Cog):
             await interaction.response.send_message(
                 f"Only <@{q.starter_id}> (who started it) or a mod can end this quiz.", ephemeral=True)
             return
-        await interaction.response.send_message(
-            self._results_text(q, gave_up=True), allowed_mentions=discord.AllowedMentions.none())
-        await self._finish(interaction.channel_id)
+        await self._finish(interaction.channel, gave_up=True, interaction=interaction)
 
     @quiz.command(name="board", description="Repost the quiz board at the bottom of the channel")
     async def quiz_board(self, interaction: discord.Interaction):
@@ -170,13 +168,30 @@ class QuizCog(commands.Cog):
         rows = [f"{medals[i] if i < 3 else f'{i + 1}.'} <@{uid}> — {n}" for i, (uid, n) in enumerate(board)]
         return head + "\n" + "\n".join(rows)
 
-    async def _finish(self, channel_id: int):
-        task = self._pending_edits.pop(channel_id, None)
+    async def _finish(self, channel, gave_up: bool, interaction: discord.Interaction | None = None):
+        """Repost the revealed board at the bottom of the channel, then the leaderboard."""
+        q = self.quizzes.pop(channel.id, None)
+        if not q:
+            return
+        self._save_state()
+        task = self._pending_edits.pop(channel.id, None)
         if task:
             task.cancel()
-        await self._edit_board(channel_id, reveal=True)
-        self.quizzes.pop(channel_id, None)
-        self._save_state()
+
+        final = self._embed(q, reveal=True)
+        if interaction:
+            await interaction.response.send_message(embed=final)
+        else:
+            await channel.send(embed=final)
+        await channel.send(self._results_text(q, gave_up=gave_up),
+                           allowed_mentions=discord.AllowedMentions.none())
+
+        if q.board_message_id:
+            try:
+                await channel.get_partial_message(q.board_message_id).edit(
+                    content="⬇️ Final board below", embed=None)
+            except discord.HTTPException:
+                pass
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message):
@@ -195,10 +210,7 @@ class QuizCog(commands.Cog):
         self._save_state()
         await self._react(message, "✅")
         if q.done:
-            await message.channel.send(
-                self._results_text(q, gave_up=False),
-                allowed_mentions=discord.AllowedMentions.none())
-            await self._finish(message.channel.id)
+            await self._finish(message.channel, gave_up=False)
         else:
             self._schedule_edit(message.channel.id)
 
