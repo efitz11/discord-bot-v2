@@ -172,10 +172,9 @@ async def test_quiz_end_reveals_missed_answers(cog):
     assert 5 not in cog.quizzes
 
 
-def test_full_name_inside_sentence_counts_last_name_does_not():
+def test_full_name_inside_sentence_counts():
     q = make("3B · 000 HR: Ty Wigginton\nRF · 000 HR: Jayson Werth")
     assert q.guess("Is it fucking Ty Wigginton lol", 1) == [0]
-    assert q.guess("i think it's werth", 1) == []
     assert q.guess("werth?", 1) == [1]
     assert q.guess("not tywigginton", 1) == []   # word boundaries respected
 
@@ -236,3 +235,31 @@ async def test_quiz_hint_command(cog):
     assert [c.value for c in choices] == ["#0"]          # slot 1 has no hints left
     await cog.quiz_hint.callback(cog, inter, slot="#1")
     assert inter.response.send_message.await_args.kwargs.get("ephemeral")   # no hints left
+
+
+def test_last_name_inside_sentence(monkeypatch):
+    import core.quiz as cq
+    monkeypatch.setattr(cq, "_common_words", {"wood", "call", "young", "did", "is", "it"})
+    q = make("2007: Jesus Flores\n2024: James Wood\n2022: Alex Call\n2025: Jacob Young\n2019: Victor Robles")
+    assert q.guess("Did Flores debut in 09?", 1) == [0]
+    assert q.guess("knock on wood", 1) == []          # common word, lowercase
+    assert q.guess("Young guys are clutch", 1) == []  # capitalized only because it starts the sentence
+    assert q.guess("is it Wood?", 2) == [1]           # capitalized mid-sentence
+    assert q.guess("maybe robles lol", 3) == [4]      # uncommon surname, any case
+    assert q.guess("I'll Call it", 3) == [2]          # capitalized mid-sentence counts (accepted tradeoff)
+
+
+def test_last_name_in_sentence_skips_shared_open_surname(monkeypatch):
+    import core.quiz as cq
+    monkeypatch.setattr(cq, "_common_words", set())
+    q = make("1: Will Smith\n2: Dominic Smith\n3: Juan Soto")
+    assert q.guess("is it smith", 1) == []
+    assert q.guess("maybe Smith or Soto", 1) == [2]
+
+
+def test_no_dictionary_treats_words_as_common(monkeypatch):
+    import core.quiz as cq
+    monkeypatch.setattr(cq, "_common_words", set())   # dictionary missing
+    q = make("1: Jesus Flores")
+    assert q.guess("did flores debut", 1) == []
+    assert q.guess("did Flores debut", 1) == [0]
