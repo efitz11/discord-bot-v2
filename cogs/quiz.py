@@ -68,7 +68,7 @@ class QuizCog(commands.Cog):
         if reveal or q.done:
             status = "Final"
         elif q.targeted:
-            status = f"Name the slot with your guess, e.g. \"{q.slots[0].label.split()[0]} Name\""
+            status = f"Name the slot with your guess, e.g. \"{q.slots[0].label.split()[0]}{' Year' if q.slots[0].note else ''} Name\""
         else:
             status = "Type your guesses in the channel"
         embed = discord.Embed(title=q.title, description=q.render(reveal=reveal), color=EMBED_COLOR)

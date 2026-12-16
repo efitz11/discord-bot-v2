@@ -67,6 +67,12 @@ class Slot:
         """The answer without display-only notes in parentheses: "Max Scherzer (2018)" -> "Max Scherzer"."""
         return " ".join(re.sub(r"\([^)]*\)", " ", self.answer).split()) or self.answer
 
+    @property
+    def note(self) -> list[str]:
+        """Words in the answer's parentheses ("Bryce Harper (2015)" -> ["2015"]). In targeted
+        mode a guess must include them too: "RF 2015 Harper"."""
+        return [w for m in re.findall(r"\(([^)]*)\)", self.answer) for w in normalize(m).split()]
+
     def hint_levels(self) -> list[str]:
         """Hints revealed in order: the custom hint (if any), then initials."""
         words = [w for w in self.name.split() if normalize(w) not in _SUFFIXES and normalize(w)]
@@ -199,15 +205,28 @@ class Quiz:
         return set()
 
     def _targets(self, text: str):
-        """Targeted mode: for each word naming an open slot, yield (that slot's open indices,
-        a sub-quiz of just those slots, the guess with the slot word removed)."""
+        """Targeted mode: for each word naming an open slot, yield (candidate slot indices,
+        a sub-quiz of just those slots, the guess with the slot word and note words removed).
+        Slots whose answer has a note ("(2015)") are only candidates if the guess includes it."""
         words = text.split()
         for pos, w in enumerate(words):
             tag = normalize(w)
-            cands = [i for i, s in enumerate(self.slots) if tag and s.tag == tag and i not in self.filled]
-            if cands:
+            rest = words[:pos] + words[pos + 1:]
+            open_ = [i for i, s in enumerate(self.slots) if tag and s.tag == tag and i not in self.filled]
+            for note in dict.fromkeys(tuple(self.slots[i].note) for i in open_):
+                remaining = list(rest)
+                ok = True
+                for n in note:
+                    hit = next((j for j, r in enumerate(remaining) if normalize(r) == n), None)
+                    if hit is None:
+                        ok = False
+                        break
+                    remaining.pop(hit)
+                if not ok:
+                    continue
+                cands = [i for i in open_ if tuple(self.slots[i].note) == note]
                 sub = Quiz(title="", slots=[self.slots[i] for i in cands], starter_id=0)
-                yield cands, sub, " ".join(words[:pos] + words[pos + 1:])
+                yield cands, sub, " ".join(remaining)
 
     def _guess_targeted(self, text: str) -> list[int]:
         for cands, sub, rest in self._targets(text):
