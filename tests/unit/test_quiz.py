@@ -314,3 +314,22 @@ def test_targeted_shared_label_and_ambiguity():
     assert q.is_ambiguous("2010 smith")
     assert q.guess("2010 smith", 1) == []
     assert q.guess("2010 Will Smith", 1) == [2]
+
+
+def test_parenthetical_in_answer_is_display_only():
+    q = make("C · 4.3 WAR: Wilson Ramos (2011) ? 2011")
+    assert q.slots[0].hint_levels() == ["2011", "W. R."]
+    assert q.guess("Ramos", 1) == [0]
+    assert "**Wilson Ramos (2011)**" in q.render()
+
+
+def test_targeted_requires_position_year_and_name():
+    q = make_targeted("CF · 4.4 WAR: Bryce Harper (2012) ? 2012\nRF · 9.3 WAR: Bryce Harper (2015) ? 2015\n"
+                      "SP · 7.5 WAR: Max Scherzer (2018) ? 2018\nRP · 1.9 WAR: Sean Doolittle (2018) ? 2018")
+    assert q.guess("RF Harper", 1) == []               # year missing
+    assert q.guess("2015 Harper", 1) == []             # position missing
+    assert q.guess("RF 2012 Harper", 1) == []          # wrong year
+    assert q.guess("RF 2015 Harper", 1) == [1]
+    assert q.guess("cf bryce harper 2012", 1) == [0]   # any order
+    assert q.guess("RP 2018 Doolittle", 1) == [3]
+    assert q.guess("SP Scherzer (2018)", 1) == [2]
