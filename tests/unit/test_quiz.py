@@ -314,3 +314,11 @@ def test_targeted_shared_label_and_ambiguity():
     assert q.is_ambiguous("2010 smith")
     assert q.guess("2010 smith", 1) == []
     assert q.guess("2010 Will Smith", 1) == [2]
+
+
+def test_parenthetical_in_answer_is_display_only():
+    q = make_targeted("C · 4.3 WAR: Wilson Ramos (2011) ? 2011\nSP · 7.5 WAR: Max Scherzer (2018) ? 2018")
+    assert q.slots[0].hint_levels() == ["2011", "W. R."]
+    assert q.guess("C Ramos", 1) == [0]
+    assert q.guess("SP max scherzer", 1) == [1]
+    assert "**Wilson Ramos (2011)**" in q.render()

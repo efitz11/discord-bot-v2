@@ -62,9 +62,14 @@ class Slot:
     aliases: list[str] = field(default_factory=list)
     hint: str = ""      # optional custom hint, e.g. "MIL"
 
+    @property
+    def name(self) -> str:
+        """The answer without display-only notes in parentheses: "Max Scherzer (2018)" -> "Max Scherzer"."""
+        return " ".join(re.sub(r"\([^)]*\)", " ", self.answer).split()) or self.answer
+
     def hint_levels(self) -> list[str]:
         """Hints revealed in order: the custom hint (if any), then initials."""
-        words = [w for w in self.answer.split() if normalize(w) not in _SUFFIXES and normalize(w)]
+        words = [w for w in self.name.split() if normalize(w) not in _SUFFIXES and normalize(w)]
         initials = " ".join(normalize(w)[0].upper() + "." for w in words)
         return ([self.hint] if self.hint else []) + [initials]
 
@@ -77,10 +82,10 @@ class Slot:
     @property
     def key(self) -> str:
         """Identity of the player: slots with the same key are filled together."""
-        return _strip_suffix(normalize(self.answer))
+        return _strip_suffix(normalize(self.name))
 
     def full_keys(self) -> set[str]:
-        keys = {self.key, normalize(self.answer)}
+        keys = {self.key, normalize(self.name)}
         keys.update(_strip_suffix(normalize(a)) for a in self.aliases)
         keys.update(normalize(a) for a in self.aliases)
         return {k for k in keys if k}
