@@ -25,12 +25,13 @@ class QuizModal(discord.ui.Modal, title="New list quiz"):
         placeholder="2005: Ryan Zimmerman\n2009: Stephen Strasburg | Stras ? SDSU\n(| = alt spelling, ? = hint)",
         max_length=4000)
 
-    def __init__(self, cog: "QuizCog"):
+    def __init__(self, cog: "QuizCog", targeted: bool = False):
         super().__init__()
         self.cog = cog
+        self.targeted = targeted
 
     async def on_submit(self, interaction: discord.Interaction):
-        await self.cog.start_quiz(interaction, str(self.quiz_title), str(self.answers))
+        await self.cog.start_quiz(interaction, str(self.quiz_title), str(self.answers), self.targeted)
 
 
 class QuizCog(commands.Cog):
@@ -64,7 +65,12 @@ class QuizCog(commands.Cog):
     # ── board ───────────────────────────────────────────
 
     def _embed(self, q: Quiz, reveal: bool = False) -> discord.Embed:
-        status = "Final" if reveal or q.done else "Type your guesses in the channel"
+        if reveal or q.done:
+            status = "Final"
+        elif q.targeted:
+            status = f"Name the slot with your guess, e.g. \"{q.slots[0].label.split()[0]} Name\""
+        else:
+            status = "Type your guesses in the channel"
         embed = discord.Embed(title=q.title, description=q.render(reveal=reveal), color=EMBED_COLOR)
         used = sum(q.hints.values())
         hints = f" · 💡 {used} hint{'s' if used != 1 else ''}" if used else ""
@@ -99,14 +105,16 @@ class QuizCog(commands.Cog):
     # ── commands ────────────────────────────────────────
 
     @quiz.command(name="new", description="Start a list quiz in this channel by pasting the answers")
-    async def quiz_new(self, interaction: discord.Interaction):
+    @app_commands.describe(targeted="Guesses must name the slot too, e.g. \"2015 Harper\" (default: off)")
+    async def quiz_new(self, interaction: discord.Interaction, targeted: bool = False):
         if interaction.channel_id in self.quizzes:
             await interaction.response.send_message(
                 "There's already a quiz running here — `/quiz end` it first.", ephemeral=True)
             return
-        await interaction.response.send_modal(QuizModal(self))
+        await interaction.response.send_modal(QuizModal(self, targeted))
 
-    async def start_quiz(self, interaction: discord.Interaction, title: str, text: str):
+    async def start_quiz(self, interaction: discord.Interaction, title: str, text: str,
+                         targeted: bool = False):
         cid = interaction.channel_id
         if cid in self.quizzes:
             await interaction.response.send_message("Someone else just started a quiz here.", ephemeral=True)
@@ -116,7 +124,7 @@ class QuizCog(commands.Cog):
         except ParseError as e:
             await interaction.response.send_message(f"Couldn't read that list: {e}", ephemeral=True)
             return
-        q = Quiz(title=title.strip(), slots=slots, starter_id=interaction.user.id)
+        q = Quiz(title=title.strip(), slots=slots, starter_id=interaction.user.id, targeted=targeted)
         if q.max_render_len() > EMBED_LIMIT:
             await interaction.response.send_message(
                 f"That list is too long to fit on one board ({len(slots)} entries). Try fewer entries "

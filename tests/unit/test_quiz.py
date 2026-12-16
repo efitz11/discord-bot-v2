@@ -271,3 +271,46 @@ def test_single_word_surname_always_counts_even_if_common_word(monkeypatch):
     for guess in ("Wood", "wood", "Wood?", "WOOD"):
         q = make("2024: James Wood")
         assert q.guess(guess, 1) == [0], guess
+
+
+# ── targeted mode ───────────────────────────────────
+
+TARGETED = """2015 · 42 HR: Bryce Harper
+2016 · 24 HR: Bryce Harper
+2017 · 29 HR: Bryce Harper | Bryce
+2024 · 05 HR: James Wood
+C · 287 HR: Wilson Ramos"""
+
+
+def make_targeted(text=TARGETED):
+    return Quiz(title="t", slots=parse_list(text), starter_id=1, targeted=True)
+
+
+def test_targeted_requires_slot():
+    q = make_targeted()
+    assert q.guess("Harper", 1) == []                  # bare name doesn't count
+    assert q.guess("Bryce Harper", 1) == []
+    assert q.guess("2015 Harper", 1) == [0]            # only that slot
+    assert q.guess("Harper 2016", 2) == [1]            # either order
+    assert q.guess("2017: bryce", 2) == [2]            # alias + colon
+    assert q.guess("2015 Harper", 3) == []             # already filled
+    assert q.guess("2024 Ramos", 3) == []              # wrong slot
+    assert q.guess("c ramos", 3) == [4]                # position labels, any case
+    assert q.guess("2024 wood", 3) == [3]              # common-word surname alone with slot
+    assert q.leaderboard() == [(2, 2), (3, 2), (1, 1)]   # each slot counts separately
+
+
+def test_targeted_typos_and_roundtrip():
+    q = make_targeted()
+    assert q.guess("2015 Harpr", 1) == [0]
+    q2 = Quiz.from_dict(q.to_dict())
+    assert q2.targeted and q2.guess("2015 Harper", 1) == []
+    assert not Quiz.from_dict(make().to_dict()).targeted
+
+
+def test_targeted_shared_label_and_ambiguity():
+    q = make_targeted("2009: Nyjer Morgan\n2009: Ian Desmond\n2010: Will Smith\n2010: Dominic Smith")
+    assert q.guess("2009 Desmond", 1) == [1]
+    assert q.is_ambiguous("2010 smith")
+    assert q.guess("2010 smith", 1) == []
+    assert q.guess("2010 Will Smith", 1) == [2]

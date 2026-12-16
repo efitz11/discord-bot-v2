@@ -69,6 +69,12 @@ class Slot:
         return ([self.hint] if self.hint else []) + [initials]
 
     @property
+    def tag(self) -> str:
+        """How a targeted guess names this slot: the label's first word ("2015", "3b", "c")."""
+        parts = normalize(self.label).split()
+        return parts[0] if parts else ""
+
+    @property
     def key(self) -> str:
         """Identity of the player: slots with the same key are filled together."""
         return _strip_suffix(normalize(self.answer))
@@ -121,6 +127,7 @@ class Quiz:
     filled: dict[int, int] = field(default_factory=dict)  # slot index -> user id
     board_message_id: int | None = None
     hints: dict[int, int] = field(default_factory=dict)   # slot index -> hint levels revealed
+    targeted: bool = False  # guesses must name the slot too ("2015 Harper")
 
     # ── matching ─────────────────────────────────────────
 
@@ -186,8 +193,29 @@ class Quiz:
             return best
         return set()
 
+    def _targets(self, text: str):
+        """Targeted mode: for each word naming an open slot, yield (that slot's open indices,
+        a sub-quiz of just those slots, the guess with the slot word removed)."""
+        words = text.split()
+        for pos, w in enumerate(words):
+            tag = normalize(w)
+            cands = [i for i, s in enumerate(self.slots) if tag and s.tag == tag and i not in self.filled]
+            if cands:
+                sub = Quiz(title="", slots=[self.slots[i] for i in cands], starter_id=0)
+                yield cands, sub, " ".join(words[:pos] + words[pos + 1:])
+
+    def _guess_targeted(self, text: str) -> list[int]:
+        for cands, sub, rest in self._targets(text):
+            keys = sub.match(rest)
+            hits = [i for i in cands if self.slots[i].key in keys]
+            if hits:
+                return hits
+        return []
+
     def is_ambiguous(self, guess: str) -> bool:
         """True if the guess is a last name shared by 2+ players still open."""
+        if self.targeted:
+            return any(sub.is_ambiguous(rest) for _, sub, rest in self._targets(guess))
         g = _strip_suffix(normalize(guess))
         if not g or any(g in s.full_keys() for s in self.slots):
             return False
@@ -195,9 +223,13 @@ class Quiz:
         return len(open_) > 1
 
     def guess(self, text: str, user_id: int) -> list[int]:
-        """Apply a guess; return the slot indices newly filled (all slots for that player)."""
-        keys = self.match(text)
-        newly = [i for i, s in enumerate(self.slots) if s.key in keys and i not in self.filled]
+        """Apply a guess; return the slot indices newly filled (all slots for that player,
+        or just the named slot in targeted mode)."""
+        if self.targeted:
+            newly = self._guess_targeted(text)
+        else:
+            keys = self.match(text)
+            newly = [i for i, s in enumerate(self.slots) if s.key in keys and i not in self.filled]
         for i in newly:
             self.filled[i] = user_id
         return newly
@@ -257,10 +289,11 @@ class Quiz:
                    + 1 for s in self.slots)
 
     def leaderboard(self) -> list[tuple[int, int]]:
-        """[(user_id, count)] sorted by count desc. Duplicate slots count once per player."""
-        counts: dict[int, set[str]] = {}
+        """[(user_id, count)] sorted by count desc. Duplicate slots count once per player,
+        except in targeted mode where each slot was guessed separately."""
+        counts: dict[int, set] = {}
         for i, uid in self.filled.items():
-            counts.setdefault(uid, set()).add(self.slots[i].key)
+            counts.setdefault(uid, set()).add(i if self.targeted else self.slots[i].key)
         return sorted(((u, len(k)) for u, k in counts.items()), key=lambda t: -t[1])
 
     # ── persistence ─────────────────────────────────────
@@ -274,6 +307,7 @@ class Quiz:
                       for s in self.slots],
             "hints": {str(k): v for k, v in self.hints.items()},
             "filled": {str(k): v for k, v in self.filled.items()},
+            "targeted": self.targeted,
         }
 
     @classmethod
@@ -285,4 +319,5 @@ class Quiz:
             slots=[Slot(**s) for s in d["slots"]],
             filled={int(k): v for k, v in d.get("filled", {}).items()},
             hints={int(k): v for k, v in d.get("hints", {}).items()},
+            targeted=d.get("targeted", False),
         )
