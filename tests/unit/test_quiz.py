@@ -263,3 +263,11 @@ def test_no_dictionary_treats_words_as_common(monkeypatch):
     q = make("1: Jesus Flores")
     assert q.guess("did flores debut", 1) == []
     assert q.guess("did Flores debut", 1) == [0]
+
+
+def test_single_word_surname_always_counts_even_if_common_word(monkeypatch):
+    import core.quiz as cq
+    monkeypatch.setattr(cq, "_common_words", {"wood", "young", "call"})
+    for guess in ("Wood", "wood", "Wood?", "WOOD"):
+        q = make("2024: James Wood")
+        assert q.guess(guess, 1) == [0], guess
