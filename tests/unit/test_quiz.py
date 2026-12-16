@@ -178,3 +178,61 @@ def test_full_name_inside_sentence_counts_last_name_does_not():
     assert q.guess("i think it's werth", 1) == []
     assert q.guess("werth?", 1) == [1]
     assert q.guess("not tywigginton", 1) == []   # word boundaries respected
+
+
+# ── hints ───────────────────────────────────────────
+
+HR_K = """2015 · 47 HR · 208 K: Chris Davis ? BAL
+2016 · 41 HR · 206 K: Chris Carter ? MIL
+2022 · 46 HR · 200 K: Kyle Schwarber ? PHI"""
+
+
+def test_parse_hint_and_levels():
+    slots = parse_list("1: Ken Griffey Jr. | Junior ? SEA\n2: Juan Soto")
+    assert slots[0].hint == "SEA" and slots[0].aliases == ["Junior"]
+    assert slots[0].hint_levels() == ["SEA", "K. G."]
+    assert slots[1].hint_levels() == ["J. S."]          # no custom hint → initials only
+
+
+def test_give_hint_random_spreads_then_deepens():
+    import random
+    q = make(HR_K)
+    rng = random.Random(0)
+    first = {q.give_hint(rng=rng) for _ in range(3)}
+    assert first == {0, 1, 2}                           # every slot gets a 1st hint before any 2nd
+    assert all(v == 1 for v in q.hints.values())
+    for _ in range(3):
+        q.give_hint(rng=rng)
+    assert q.give_hint(rng=rng) is None                 # all hints used
+    assert "💡 BAL · C. D." in q.render()
+
+
+def test_hint_specific_slot_and_solved_slot():
+    q = make(HR_K)
+    q.guess("Davis", 1)
+    assert q.give_hint(0) is None                       # solved
+    assert q.give_hint(1) == 1
+    assert q.shown_hints(1) == "MIL"
+    assert "MIL" not in q.render().splitlines()[0]
+    q2 = Quiz.from_dict(q.to_dict())
+    assert q2.hints == {1: 1} and q2.slots[1].hint == "MIL"
+
+
+def test_old_state_without_hints_loads():
+    d = make().to_dict()
+    del d["hints"]
+    for s in d["slots"]:
+        del s["hint"]
+    assert Quiz.from_dict(d).hints == {}
+
+
+async def test_quiz_hint_command(cog):
+    inter = MagicMock()
+    inter.channel_id = 5
+    inter.response.send_message = AsyncMock()
+    await cog.quiz_hint.callback(cog, inter, slot="#1")
+    assert "T. T." in inter.response.send_message.await_args.args[0]
+    choices = await cog.quiz_hint_autocomplete(inter, "")
+    assert [c.value for c in choices] == ["#0"]          # slot 1 has no hints left
+    await cog.quiz_hint.callback(cog, inter, slot="#1")
+    assert inter.response.send_message.await_args.kwargs.get("ephemeral")   # no hints left

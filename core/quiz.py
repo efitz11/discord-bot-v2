@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import difflib
+import random
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -33,6 +34,13 @@ class Slot:
     label: str          # shown on the board, e.g. "2005"
     answer: str         # display name, e.g. "Ryan Zimmerman"
     aliases: list[str] = field(default_factory=list)
+    hint: str = ""      # optional custom hint, e.g. "MIL"
+
+    def hint_levels(self) -> list[str]:
+        """Hints revealed in order: the custom hint (if any), then initials."""
+        words = [w for w in self.answer.split() if normalize(w) not in _SUFFIXES and normalize(w)]
+        initials = " ".join(normalize(w)[0].upper() + "." for w in words)
+        return ([self.hint] if self.hint else []) + [initials]
 
     @property
     def key(self) -> str:
@@ -58,7 +66,7 @@ class ParseError(ValueError):
 
 
 def parse_list(text: str) -> list[Slot]:
-    """Parse one answer per line: `label: Answer | alias | alias`. Label is optional."""
+    """Parse one answer per line: `label: Answer | alias ? hint`. Label, aliases and hint are optional."""
     slots: list[Slot] = []
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for i, line in enumerate(lines, 1):
@@ -68,10 +76,12 @@ def parse_list(text: str) -> list[Slot]:
             label, rest = line.split("\t", 1)
         else:
             label, rest = str(i), line
+        rest, _, hint = rest.partition("?")
         names = [n.strip() for n in rest.split("|") if n.strip()]
         if not names or not normalize(names[0]):
             raise ParseError(f"Line {i} has no answer: `{line}`")
-        slots.append(Slot(label=label.strip() or str(i), answer=names[0], aliases=names[1:]))
+        slots.append(Slot(label=label.strip() or str(i), answer=names[0], aliases=names[1:],
+                          hint=hint.strip()))
     if not slots:
         raise ParseError("The list is empty.")
     return slots
@@ -84,6 +94,7 @@ class Quiz:
     starter_id: int
     filled: dict[int, int] = field(default_factory=dict)  # slot index -> user id
     board_message_id: int | None = None
+    hints: dict[int, int] = field(default_factory=dict)   # slot index -> hint levels revealed
 
     # ── matching ─────────────────────────────────────────
 
@@ -149,6 +160,29 @@ class Quiz:
             self.filled[i] = user_id
         return newly
 
+    # ── hints ───────────────────────────────────────────
+
+    def hintable(self) -> list[int]:
+        """Unsolved slots that still have a hint left to reveal."""
+        return [i for i, s in enumerate(self.slots)
+                if i not in self.filled and self.hints.get(i, 0) < len(s.hint_levels())]
+
+    def give_hint(self, slot: int | None = None, rng: random.Random | None = None) -> int | None:
+        """Reveal the next hint for `slot` (or a random least-hinted slot). Returns the slot, or None."""
+        options = self.hintable()
+        if slot is None:
+            if not options:
+                return None
+            fewest = min(self.hints.get(i, 0) for i in options)
+            slot = (rng or random).choice([i for i in options if self.hints.get(i, 0) == fewest])
+        elif slot not in options:
+            return None
+        self.hints[slot] = self.hints.get(slot, 0) + 1
+        return slot
+
+    def shown_hints(self, i: int) -> str:
+        return " · ".join(self.slots[i].hint_levels()[:self.hints.get(i, 0)])
+
     @property
     def done(self) -> bool:
         return len(self.filled) == len(self.slots)
@@ -168,14 +202,17 @@ class Quiz:
             elif reveal:
                 lines.append(f"{label} ❌ *{s.answer}*")
             else:
-                lines.append(f"{label} ` {'_' * 12} `")
+                hint = self.shown_hints(i)
+                lines.append(f"{label} ` {'_' * 12} `" + (f" 💡 {hint}" if hint else ""))
         return "\n".join(lines)
 
     def max_render_len(self) -> int:
         """Length of the board when every slot is filled (worst case for the embed limit)."""
         width = max(len(s.label) for s in self.slots)
         fake_mention = len("<@123456789012345678901>")
-        return sum(len(f"`{s.label.rjust(width)}` **{s.answer}** — ") + fake_mention + 1 for s in self.slots)
+        return sum(max(len(f"`{s.label.rjust(width)}` **{s.answer}** — ") + fake_mention,
+                       len(f"`{s.label.rjust(width)}` ` {'_' * 12} ` 💡 ") + len(" · ".join(s.hint_levels())))
+                   + 1 for s in self.slots)
 
     def leaderboard(self) -> list[tuple[int, int]]:
         """[(user_id, count)] sorted by count desc. Duplicate slots count once per player."""
@@ -191,7 +228,9 @@ class Quiz:
             "title": self.title,
             "starter_id": self.starter_id,
             "board_message_id": self.board_message_id,
-            "slots": [{"label": s.label, "answer": s.answer, "aliases": s.aliases} for s in self.slots],
+            "slots": [{"label": s.label, "answer": s.answer, "aliases": s.aliases, "hint": s.hint}
+                      for s in self.slots],
+            "hints": {str(k): v for k, v in self.hints.items()},
             "filled": {str(k): v for k, v in self.filled.items()},
         }
 
@@ -203,4 +242,5 @@ class Quiz:
             board_message_id=d.get("board_message_id"),
             slots=[Slot(**s) for s in d["slots"]],
             filled={int(k): v for k, v in d.get("filled", {}).items()},
+            hints={int(k): v for k, v in d.get("hints", {}).items()},
         )
