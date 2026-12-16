@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import difflib
+import os
 import random
 import re
 import unicodedata
@@ -11,6 +12,31 @@ EMBED_LIMIT = 4096
 FUZZY_MIN_LEN = 5
 FUZZY_RATIO = 0.85
 _SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
+WORDS_FILE = os.getenv("QUIZ_WORDS_FILE", "/usr/share/dict/words")
+_common_words: set[str] | None = None
+
+
+def _is_common_word(word: str) -> bool:
+    """True if `word` is an ordinary lowercase English word (e.g. 'wood', 'call', 'young').
+    Without a dictionary, every word is treated as common (the cautious choice)."""
+    global _common_words
+    if _common_words is None:
+        try:
+            with open(WORDS_FILE, encoding="utf-8", errors="ignore") as f:
+                _common_words = {normalize(w) for w in f if w.strip().islower()}
+        except OSError:
+            _common_words = set()
+    return word in _common_words if _common_words else True
+
+
+def _capitalized_tokens(text: str) -> set[str]:
+    """Normalized tokens that were capitalized in the original text, excluding the first word."""
+    caps = set()
+    for i, word in enumerate(text.split()):
+        word = word.lstrip("\"'(*_~`")
+        if i > 0 and word[:1].isupper():
+            caps.update(normalize(word).split())
+    return caps
 
 
 def normalize(text: str) -> str:
@@ -112,7 +138,6 @@ class Quiz:
             return full
 
         # Full names (or aliases) also count inside a sentence: "is it ty wigginton lol".
-        # Last names alone don't, since common ones ("rose", "young") would trip on chat.
         padded = f" {g} "
         in_sentence = {s.key for s in self.slots
                        if any(f" {k} " in padded for k in s.full_keys())}
@@ -127,6 +152,23 @@ class Quiz:
             if len(open_) == 1:
                 return open_
             return set() if open_ else by_last
+
+        # Last names inside a sentence: "did Flores debut in 09?". Surnames that are also
+        # ordinary words ("Call", "Wood", "Young") only count when capitalized mid-sentence,
+        # so "knock on wood" doesn't fill James Wood.
+        caps = _capitalized_tokens(guess)
+        mentioned: dict[str, set[str]] = {}
+        for s in self.slots:
+            for k in s.last_name_keys():
+                if f" {k} " in padded and all(w in caps or not _is_common_word(w) for w in k.split()):
+                    mentioned.setdefault(k, set()).add(s.key)
+        found: set[str] = set()
+        for players in mentioned.values():
+            open_ = players & self._unfilled_keys()
+            if len(open_) == 1:          # skip surnames shared by 2+ open players
+                found |= open_
+        if found:
+            return found
 
         if len(g) < FUZZY_MIN_LEN:
             return set()
