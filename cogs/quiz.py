@@ -22,7 +22,7 @@ class QuizModal(discord.ui.Modal, title="New list quiz"):
     answers = discord.ui.TextInput(
         label="Answers, one per line (label: answer | alias)",
         style=discord.TextStyle.paragraph,
-        placeholder="2005: Ryan Zimmerman\n2006: Chris Marrero\n2009: Stephen Strasburg | Stras",
+        placeholder="2005: Ryan Zimmerman\n2009: Stephen Strasburg | Stras ? SDSU\n(| = alt spelling, ? = hint)",
         max_length=4000)
 
     def __init__(self, cog: "QuizCog"):
@@ -66,7 +66,9 @@ class QuizCog(commands.Cog):
     def _embed(self, q: Quiz, reveal: bool = False) -> discord.Embed:
         status = "Final" if reveal or q.done else "Type your guesses in the channel"
         embed = discord.Embed(title=q.title, description=q.render(reveal=reveal), color=EMBED_COLOR)
-        embed.set_footer(text=f"{q.progress()} found · {status}")
+        used = sum(q.hints.values())
+        hints = f" · 💡 {used} hint{'s' if used != 1 else ''}" if used else ""
+        embed.set_footer(text=f"{q.progress()} found{hints} · {status}")
         return embed
 
     async def _edit_board(self, channel_id: int, reveal: bool = False):
@@ -155,6 +157,40 @@ class QuizCog(commands.Cog):
                     content="⬇️ Board moved down", embed=None)
             except discord.HTTPException:
                 pass
+
+    @quiz.command(name="hint", description="Reveal a hint for a random unsolved slot (or pick one)")
+    @app_commands.describe(slot="Which slot to get a hint for (default: random)")
+    async def quiz_hint(self, interaction: discord.Interaction, slot: str | None = None):
+        q = self.quizzes.get(interaction.channel_id)
+        if not q:
+            await interaction.response.send_message("No quiz running in this channel.", ephemeral=True)
+            return
+        idx = None
+        if slot is not None:
+            if slot.startswith("#") and slot[1:].isdigit() and int(slot[1:]) < len(q.slots):
+                idx = int(slot[1:])   # from autocomplete
+            else:
+                idx = next((i for i, s in enumerate(q.slots) if s.label.lower() == slot.strip().lower()), None)
+            if idx is None:
+                await interaction.response.send_message(f"No slot called `{slot}`.", ephemeral=True)
+                return
+        got = q.give_hint(idx)
+        if got is None:
+            msg = "That slot has no hints left (or is already solved)." if idx is not None else "No hints left!"
+            await interaction.response.send_message(msg, ephemeral=True)
+            return
+        self._save_state()
+        await interaction.response.send_message(f"💡 `{q.slots[got].label}` — {q.shown_hints(got)}")
+        self._schedule_edit(interaction.channel_id)
+
+    @quiz_hint.autocomplete("slot")
+    async def quiz_hint_autocomplete(self, interaction: discord.Interaction, current: str):
+        q = self.quizzes.get(interaction.channel_id)
+        if not q:
+            return []
+        cur = current.lower()
+        return [app_commands.Choice(name=q.slots[i].label[:100], value=f"#{i}")
+                for i in q.hintable() if cur in q.slots[i].label.lower()][:25]
 
     # ── guessing ────────────────────────────────────────
 
