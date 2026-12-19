@@ -2,15 +2,21 @@
 import asyncio
 import json
 import os
+import time
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+from core import chains
 from core.quiz import EMBED_LIMIT, ParseError, Quiz, parse_list
+from core.utils import et_now
 
 _STATE_DIR = os.getenv("STATE_DIR", ".")
 QUIZ_STATE_FILE = os.path.join(_STATE_DIR, "quiz_state.json")
+CHAINS_RECENT_FILE = os.path.join(_STATE_DIR, "quiz_chains_recent.json")
+CHAINS_RECENT_LIMIT = 150   # don't reuse a player until this many others have been used
+CHAINS_POOL_TTL = 24 * 3600  # seconds to cache the player pool
 MAX_GUESS_LEN = 100         # longer messages are chat, not guesses
 BOARD_EDIT_DELAY = 1.0      # seconds; batches rapid guesses into one edit
 EMBED_COLOR = 0xAB0003
@@ -41,6 +47,7 @@ class QuizCog(commands.Cog):
         self.bot = bot
         self.quizzes: dict[int, Quiz] = {}          # channel id -> quiz
         self._pending_edits: dict[int, asyncio.Task] = {}
+        self._chain_pools: dict[str, tuple[float, dict[int, str]]] = {}   # mode -> (fetched at, pool)
         self._load_state()
 
     # ── persistence ─────────────────────────────────────
@@ -199,6 +206,80 @@ class QuizCog(commands.Cog):
         cur = current.lower()
         return [app_commands.Choice(name=q.slots[i].label[:100], value=f"#{i}")
                 for i in q.hintable() if cur in q.slots[i].label.lower()][:25]
+
+    # ── career chains ───────────────────────────────────
+
+    def _recent_chain_players(self) -> list[int]:
+        try:
+            with open(CHAINS_RECENT_FILE) as f:
+                return [int(x) for x in json.load(f)]
+        except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
+            return []
+
+    def _remember_chain_players(self, ids: list[int]):
+        recent = [i for i in self._recent_chain_players() if i not in ids] + ids
+        tmp = CHAINS_RECENT_FILE + ".tmp"
+        try:
+            with open(tmp, "w") as f:
+                json.dump(recent[-CHAINS_RECENT_LIMIT:], f)
+            os.replace(tmp, CHAINS_RECENT_FILE)
+        except Exception as e:
+            print(f"[quiz] failed to save recent chain players: {e}")
+
+    async def _chain_pool(self, session, mode: str, team_id: int | None) -> dict[int, str]:
+        cached = self._chain_pools.get(mode)
+        if cached and time.time() - cached[0] < CHAINS_POOL_TTL:
+            return cached[1]
+        season = et_now().year
+        pool = (await chains.favorite_pool(session, team_id, season) if team_id
+                else await chains.league_pool(session, season))
+        if pool:
+            self._chain_pools[mode] = (time.time(), pool)
+        return pool
+
+    @quiz.command(name="chains", description="Generate a career-chains quiz: name each player from the teams they played for")
+    @app_commands.describe(count="How many players (default 5)",
+                           any_team="Use players from every team, not just the favorite team (default: off)")
+    async def quiz_chains(self, interaction: discord.Interaction,
+                          count: app_commands.Range[int, 3, 10] = 5, any_team: bool = False):
+        cid = interaction.channel_id
+        if cid in self.quizzes:
+            await interaction.response.send_message(
+                "There's already a quiz running here — `/quiz end` it first.", ephemeral=True)
+            return
+        favorite = None if any_team else getattr(self.bot, "favorite_team", None)
+        team_id = None if any_team else getattr(self.bot, "favorite_team_id", None)
+        if not any_team and not (favorite and team_id):
+            await interaction.response.send_message(
+                "No FAVORITE_TEAM configured — use `any_team:True`.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            session = await self.bot.mlb_client.get_session()
+            abbrevs = await chains.team_abbrevs(session)
+            pool = await self._chain_pool(session, "any" if any_team else "favorite", team_id)
+            players = await chains.pick_players(session, pool, count, abbrevs, favorite,
+                                                set(self._recent_chain_players()))
+        except Exception as e:
+            print(f"[quiz] chain generation failed: {e}")
+            players = []
+        if len(players) < count:
+            await interaction.followup.send("Couldn't build enough career chains right now — try again.")
+            return
+        if cid in self.quizzes:   # someone started one while we were fetching
+            await interaction.followup.send("Someone else just started a quiz here.")
+            return
+
+        team_name = getattr(self.bot, "favorite_team_full", None) or favorite
+        title = "Career chains" + ("" if any_team else f" — {team_name}")
+        q = Quiz(title=title, slots=chains.make_slots(players, favorite), starter_id=interaction.user.id,
+                 targeted=True)
+        msg = await interaction.followup.send(embed=self._embed(q), wait=True)
+        q.board_message_id = msg.id
+        self.quizzes[cid] = q
+        self._save_state()
+        self._remember_chain_players([p["id"] for p in players])
 
     # ── guessing ────────────────────────────────────────
 
