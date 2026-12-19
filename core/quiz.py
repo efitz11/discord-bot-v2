@@ -11,6 +11,7 @@ from dataclasses import dataclass, field
 EMBED_LIMIT = 4096
 FUZZY_MIN_LEN = 5
 FUZZY_RATIO = 0.85
+WIDE_LABEL = 24        # labels longer than this go on their own line
 _SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 WORDS_FILE = os.getenv("QUIZ_WORDS_FILE", "/usr/share/dict/words")
 _common_words: set[str] | None = None
@@ -292,9 +293,11 @@ class Quiz:
 
     def render(self, reveal: bool = False) -> str:
         width = max(len(s.label) for s in self.slots)
+        # Long labels (e.g. career chains) would wrap if padded: put each on its own line instead.
+        wide = width > WIDE_LABEL
         lines = []
         for i, s in enumerate(self.slots):
-            label = f"`{s.label.rjust(width)}`"
+            label = f"`{s.label}`\n↳" if wide else f"`{s.label.rjust(width)}`"
             if i in self.filled:
                 lines.append(f"{label} **{s.answer}** — <@{self.filled[i]}>")
             elif reveal:
@@ -307,10 +310,14 @@ class Quiz:
     def max_render_len(self) -> int:
         """Length of the board when every slot is filled (worst case for the embed limit)."""
         width = max(len(s.label) for s in self.slots)
+        wide = width > WIDE_LABEL
         fake_mention = len("<@123456789012345678901>")
-        return sum(max(len(f"`{s.label.rjust(width)}` **{s.answer}** — ") + fake_mention,
-                       len(f"`{s.label.rjust(width)}` ` {'_' * 12} ` 💡 ") + len(" · ".join(s.hint_levels())))
-                   + 1 for s in self.slots)
+        total = 0
+        for s in self.slots:
+            label = f"`{s.label}`\n↳" if wide else f"`{s.label.rjust(width)}`"
+            total += max(len(f"{label} **{s.answer}** — ") + fake_mention,
+                         len(f"{label} ` {'_' * 12} ` 💡 ") + len(" · ".join(s.hint_levels()))) + 1
+        return total
 
     def leaderboard(self) -> list[tuple[int, int]]:
         """[(user_id, count)] sorted by count desc. Duplicate slots count once per player,
