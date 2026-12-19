@@ -333,3 +333,13 @@ def test_targeted_requires_position_year_and_name():
     assert q.guess("cf bryce harper 2012", 1) == [0]   # any order
     assert q.guess("RP 2018 Doolittle", 1) == [3]
     assert q.guess("SP Scherzer (2018)", 1) == [2]
+
+
+def test_long_labels_not_padded():
+    q = make("1 · ARI → MIL → BAL → COL → SF → WSH → X → Y → Z: Gerardo Parra\n2 · OAK → WSH: Kurt Suzuki")
+    lines = q.render().splitlines()
+    assert lines[2] == "`2 · OAK → WSH`"                     # no padding
+    assert lines[3].startswith("↳ ` ____")
+    assert q.max_render_len() >= len(q.render(reveal=True))
+    short = make().render().splitlines()[0]
+    assert short.startswith("`2005` ")                       # short labels unchanged
