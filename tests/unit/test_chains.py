@@ -39,7 +39,7 @@ def test_make_slots_orders_by_length_and_hints():
     fav = chains.make_slots(players, "WSH")
     assert fav[0].label == "1 · A → B → C → D" and fav[0].answer == "Short Guy"
     assert fav[0].hint == "SS · 2001–09"     # never with WSH → career span
-    assert fav[1].hint == "2011–12"          # Nats years
+    assert fav[1].hint == "2011–12 · P"      # Nats years + position
     anyteam = chains.make_slots(players, None)
     assert anyteam[1].hint == "P · 2010–15"
 
@@ -100,3 +100,13 @@ async def test_quiz_chains_command(cog, monkeypatch):
     del cog.quizzes[5]
     await cog.quiz_chains.callback(cog, inter, count=5, any_team=False)
     assert pick.await_args.args[5] == {0, 1, 2, 3, 4}          # recent players passed to picker
+
+
+def test_position_splits_pitchers():
+    sp = [{"team": {"id": 1}, "stat": {"gamesPitched": 30, "gamesStarted": 30}},
+          {"stat": {"gamesPitched": 99, "gamesStarted": 0}},          # season-total row ignored
+          {"team": {"id": 2}, "stat": {"gamesPitched": 20, "gamesStarted": 0}}]
+    assert chains.position("P", sp, "pitching") == "SP"
+    rp = [{"team": {"id": 1}, "stat": {"gamesPitched": 60, "gamesStarted": 2}}]
+    assert chains.position("P", rp, "pitching") == "RP"
+    assert chains.position("LF", rp, "hitting") == "LF"

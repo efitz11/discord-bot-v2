@@ -76,12 +76,22 @@ def make_slots(players: list[dict], favorite: str | None) -> list[Slot]:
     slots = []
     for n, p in enumerate(players, 1):
         if favorite and favorite in p["years"]:
-            hint = format_years(p["years"][favorite])
+            hint = f"{format_years(p['years'][favorite])} · {p['pos']}"
         else:
             all_years = [y for ys in p["years"].values() for y in ys]
             hint = f"{p['pos']} · {career_span(min(all_years), max(all_years))}"
         slots.append(Slot(label=f"{n} · {' → '.join(p['chain'])}", answer=p["name"], hint=hint))
     return slots
+
+
+def position(primary: str, splits: list[dict], group: str) -> str:
+    """Primary position, with pitchers split into SP/RP by how many of their appearances were starts."""
+    if group != "pitching":
+        return primary
+    rows = [sp.get("stat", {}) for sp in splits if sp.get("team", {}).get("id")]
+    games = sum(int(r.get("gamesPitched", 0) or 0) for r in rows)
+    starts = sum(int(r.get("gamesStarted", 0) or 0) for r in rows)
+    return "SP" if games and starts * 2 >= games else "RP"
 
 
 def qualifies(chain: list[str], games: int, group: str, favorite: str | None) -> bool:
@@ -153,7 +163,7 @@ async def fetch_player(session, pid: int, group: str, abbrevs: dict[int, str], f
     chain, years, games = build_chain(splits, abbrevs)
     if not qualifies(chain, games, group, favorite):
         return None
-    pos = person.get("primaryPosition", {}).get("abbreviation", "")
+    pos = position(person.get("primaryPosition", {}).get("abbreviation", ""), splits, group)
     return {"id": pid, "name": person["fullName"], "chain": chain, "years": years, "pos": pos}
 
 
