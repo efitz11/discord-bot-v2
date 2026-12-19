@@ -15,7 +15,7 @@ from core.utils import et_now
 _STATE_DIR = os.getenv("STATE_DIR", ".")
 QUIZ_STATE_FILE = os.path.join(_STATE_DIR, "quiz_state.json")
 CHAINS_RECENT_FILE = os.path.join(_STATE_DIR, "quiz_chains_recent.json")
-CHAINS_RECENT_LIMIT = 150   # don't reuse a player until this many others have been used
+CHAINS_RECENT_LIMIT = 100   # don't reuse a player until this many others have been used
 CHAINS_POOL_TTL = 24 * 3600  # seconds to cache the player pool
 MAX_GUESS_LEN = 100         # longer messages are chat, not guesses
 BOARD_EDIT_DELAY = 1.0      # seconds; batches rapid guesses into one edit
