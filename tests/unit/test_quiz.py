@@ -96,9 +96,8 @@ def test_too_long_list_detected():
 # ── cog ─────────────────────────────────────────────
 
 @pytest.fixture
-def cog(tmp_path, monkeypatch):
+def cog(monkeypatch):
     import cogs.quiz as cq
-    monkeypatch.setattr(cq, "QUIZ_STATE_FILE", str(tmp_path / "quiz.json"))
     monkeypatch.setattr(cq, "BOARD_EDIT_DELAY", 0)
     bot = MagicMock()
     bot.get_channel.return_value.get_partial_message.return_value.edit = AsyncMock()

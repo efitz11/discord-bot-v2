@@ -1,8 +1,8 @@
+from unittest.mock import AsyncMock, MagicMock
+
 import pytest
-from unittest.mock import AsyncMock, MagicMock, patch
-import urllib.parse
-from datetime import datetime
-from core.mlb_client import MLBClient, Team, Game, PlayerGameStats, PlayerPercentiles, SavantLeaderboard, PitchArsenal, BoxScoreData, BullpenData
+
+from core.mlb_client import BullpenData, MLBClient
 
 def make_mock_response(json_data=None, text_data=None, read_data=None, status=200):
     resp = AsyncMock()
@@ -29,7 +29,6 @@ def client(mock_session):
     return c
 
 
-@pytest.mark.asyncio
 async def test_get_team_id(client, mock_session):
     # Set get to return the same mock response for all calls
     mock_session.get.return_value = make_mock_response(json_data={
@@ -51,7 +50,6 @@ async def test_get_team_id(client, mock_session):
     assert await client.get_team_id("unknown") is None
 
 
-@pytest.mark.asyncio
 async def test_resolve_player_by_id(client, mock_session):
     mock_session.get.return_value = make_mock_response(json_data={
         "people": [{"id": 665489, "fullName": "Fernando Tatis Jr."}]
@@ -61,7 +59,6 @@ async def test_resolve_player_by_id(client, mock_session):
     assert res == {"id": "665489", "name": "Fernando Tatis Jr."}
 
 
-@pytest.mark.asyncio
 async def test_resolve_player_by_name_savant(client, mock_session):
     mock_session.get.return_value = make_mock_response(json_data=[
         {"id": 665489, "name": "Fernando Tatis Jr.", "name_display_club": "SD", "mlb": 1}
@@ -71,7 +68,6 @@ async def test_resolve_player_by_name_savant(client, mock_session):
     assert res == {"id": "665489", "name": "Fernando Tatis Jr."}
 
 
-@pytest.mark.asyncio
 async def test_resolve_player_by_name_statsapi_fallback(client, mock_session):
     def get_side_effect(url, *args, **kwargs):
         if "player/search-all" in url:
@@ -94,7 +90,6 @@ async def test_resolve_player_by_name_statsapi_fallback(client, mock_session):
     assert res == {"id": "665489", "name": "Fernando Tatis Jr."}
 
 
-@pytest.mark.asyncio
 async def test_get_team_schedule(client, mock_session):
     client.get_team_id = AsyncMock(return_value=120)
 
@@ -128,7 +123,6 @@ async def test_get_team_schedule(client, mock_session):
     assert g.status == "Final"
 
 
-@pytest.mark.asyncio
 async def test_get_player_game_stats_batting(client, mock_session):
     client.resolve_player = AsyncMock(return_value={"id": "665489", "name": "Fernando Tatis Jr."})
     client.get_team_abbrevs = AsyncMock(return_value={135: "SD"})
@@ -181,7 +175,6 @@ async def test_get_player_game_stats_batting(client, mock_session):
     assert stats.batting_stats["rbi"] == 3
 
 
-@pytest.mark.asyncio
 async def test_get_player_percentiles_batter(client, mock_session):
     client.resolve_player = AsyncMock(return_value={"id": "665489", "name": "Fernando Tatis Jr."})
     client.get_team_abbrevs = AsyncMock(return_value={135: "SD"})
@@ -212,7 +205,6 @@ async def test_get_player_percentiles_batter(client, mock_session):
     assert ev_stat["raw"] == "93.4"
 
 
-@pytest.mark.asyncio
 async def test_get_savant_leaderboard(client, mock_session):
     csv_content = """"last_name, first_name",player_id,team_name_abbrev,exit_velocity_avg
 "Soto, Juan",665742,NYY,95.6
@@ -231,7 +223,6 @@ async def test_get_savant_leaderboard(client, mock_session):
     assert lb.rows[1]['value'] == "95.6"
 
 
-@pytest.mark.asyncio
 async def test_get_pitch_arsenal(client, mock_session):
     client.resolve_player = AsyncMock(return_value={"id": "543037", "name": "Gerrit Cole"})
 
@@ -266,7 +257,6 @@ async def test_get_pitch_arsenal(client, mock_session):
     assert "24%" in block
 
 
-@pytest.mark.asyncio
 async def test_get_box_score(client, mock_session):
     client.get_team_id = AsyncMock(return_value=120)
     client.get_team_abbrevs = AsyncMock(return_value={120: "WSH", 144: "ATL"})
@@ -329,7 +319,8 @@ async def test_get_box_score(client, mock_session):
 def test_bullpen_data_formatting():
     dates = ["5/20", "5/21", "5/22", "5/23"]
     bullpen = [
-        {"name": "Finnegan", "t": "R", "era": "2.10", "5/20": "15", "5/21": "", "5/22": "12", "5/23": ""}
+        {"name": "Finnegan", "t": "R", "era": "2.10", "5/20": "15", "5/21": "", "5/22": "12", "5/23": ""},
+        {"name": "Law", "t": "R", "era": "4.56", "5/20": "10", "5/21": "12", "5/22": "15", "5/23": "20"},
     ]
     starters = [
         {"name": "Irvin", "t": "R", "era": "3.50", "5/20": "95", "5/21": "", "5/22": "", "5/23": ""}
@@ -337,8 +328,9 @@ def test_bullpen_data_formatting():
     
     bd = BullpenData("Washington Nationals", "WSH", dates, bullpen, starters)
 
-    table = bd.format_table()
-    assert "Finnegan" in table
-    assert "Irvin" in table
-    # Finnegan last threw 12 pitches two days ago — should be Fresh
-    assert "🟢" in table
+    lines = bd.format_table().splitlines()
+    # Finnegan last threw 12 pitches two days ago — Fresh
+    assert any(l.startswith("🟢 Finnegan") for l in lines)
+    # Law pitched four days running — Gassed
+    assert any(l.startswith("💀 Law") for l in lines)
+    assert any("Irvin" in l for l in lines)

@@ -1,41 +1,26 @@
 import os
-import pytest
-from unittest.mock import MagicMock, AsyncMock, patch
-import discord
-from datetime import datetime, timezone
+from unittest.mock import AsyncMock, MagicMock, patch
 
-# We'll import monitor and patch state files using a fixture
+import pytest
+
 import cogs.monitor as monitor
 
+
+def new_cog():
+    """MonitorCog with its background loops stubbed out. State files are redirected to
+    tmp_path by the autouse isolated_state fixture in conftest.py."""
+    bot = MagicMock()
+    bot.wait_until_ready = AsyncMock()
+    with patch("discord.ext.tasks.Loop.start"):
+        return monitor.MonitorCog(bot=bot)
+
+
 @pytest.fixture
-def temp_state_cog(tmp_path):
-    # Override state file paths to point to a temporary test directory
-    original_hr_file = monitor.HR_STATE_FILE
-    original_nh_file = monitor.NH_STATE_FILE
-    original_summary_file = monitor.SUMMARY_STATE_FILE
-    
-    monitor.HR_STATE_FILE = os.path.join(str(tmp_path), "hr_posted.json")
-    monitor.NH_STATE_FILE = os.path.join(str(tmp_path), "nh_state.json")
-    monitor.SUMMARY_STATE_FILE = os.path.join(str(tmp_path), "summary_state.json")
-    
-    # Mock bot dependency
-    mock_bot = MagicMock()
-    mock_bot.mlb_client = MagicMock()
-    
-    # Instantiate the cog with Loop.start mocked to prevent background thread spawning in tests
-    with patch("discord.ext.tasks.Loop.start") as mock_start:
-        cog = monitor.MonitorCog(bot=mock_bot)
-    
-    yield cog
-    
-    # Restore original paths
-    monitor.HR_STATE_FILE = original_hr_file
-    monitor.NH_STATE_FILE = original_nh_file
-    monitor.SUMMARY_STATE_FILE = original_summary_file
+def cog():
+    return new_cog()
 
 
-def test_hr_state_persistence(temp_state_cog):
-    cog = temp_state_cog
+def test_hr_state_persistence(cog):
     
     # 1. Assert initial state is empty
     assert len(cog._hr_posted) == 0
@@ -51,18 +36,15 @@ def test_hr_state_persistence(temp_state_cog):
     assert os.path.exists(monitor.HR_STATE_FILE)
     
     # 4. Create a new cog instance to verify it loads the persisted state
-    mock_bot = MagicMock()
-    with patch("discord.ext.tasks.Loop.start") as mock_start:
-        new_cog = monitor.MonitorCog(bot=mock_bot)
+    reloaded = new_cog()
     
-    assert "123456_5" in new_cog._hr_posted
-    assert "123456_8" in new_cog._hr_posted
-    assert len(new_cog._hr_posted) == 2
-    assert new_cog._hr_clear_date == "2026-05-23"
+    assert "123456_5" in reloaded._hr_posted
+    assert "123456_8" in reloaded._hr_posted
+    assert len(reloaded._hr_posted) == 2
+    assert reloaded._hr_clear_date == "2026-05-23"
 
 
-def test_nh_state_persistence(temp_state_cog):
-    cog = temp_state_cog
+def test_nh_state_persistence(cog):
     
     # 1. Assert initial state is empty
     assert len(cog._nh_alerted) == 0
@@ -83,20 +65,16 @@ def test_nh_state_persistence(temp_state_cog):
     assert os.path.exists(monitor.NH_STATE_FILE)
     
     # 4. Load in a new cog instance
-    mock_bot = MagicMock()
-    with patch("discord.ext.tasks.Loop.start") as mock_start:
-        new_cog = monitor.MonitorCog(bot=mock_bot)
+    reloaded = new_cog()
     
     # 5. Verify the key was correctly loaded back as a tuple (JSON converts it to a list, we must parse back to a tuple)
-    assert game_pk in new_cog._nh_alerted
-    assert new_cog._nh_alerted[game_pk]["key"] == (7, True)
-    assert new_cog._nh_alerted[game_pk]["perfect"] is True
-    assert game_pk in new_cog._nh_broken_posted
+    assert game_pk in reloaded._nh_alerted
+    assert reloaded._nh_alerted[game_pk]["key"] == (7, True)
+    assert reloaded._nh_alerted[game_pk]["perfect"] is True
+    assert game_pk in reloaded._nh_broken_posted
 
 
-@pytest.mark.asyncio
-async def test_duplicate_nh_alert_prevention(temp_state_cog):
-    cog = temp_state_cog
+async def test_duplicate_nh_alert_prevention(cog):
     game_pk = 777777
     channel = MagicMock()
     
@@ -148,13 +126,11 @@ async def test_duplicate_nh_alert_prevention(temp_state_cog):
     # 2. Run _process_game AGAIN with the exact same game state
     await cog._process_game(game_pk, channel)
     
-    # It should NOT alert again because the alert_key (8, False) hasn't changed
+    # It should NOT alert again because the alert_key (8, "top") hasn't changed
     cog._delayed_nh_alert.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_perfect_game_broken_no_hitter_continues(temp_state_cog):
-    cog = temp_state_cog
+async def test_perfect_game_broken_no_hitter_continues(cog):
     game_pk = 555555
     channel = MagicMock()
 
@@ -216,15 +192,8 @@ async def test_perfect_game_broken_no_hitter_continues(temp_state_cog):
     cog._delayed_pg_broken_alert.assert_not_called()
 
 
-@pytest.mark.asyncio
-async def test_duplicate_hr_alert_prevention_logic():
+async def test_duplicate_hr_alert_prevention_logic(cog):
     # Verify that a home run key skips processing if it's already in _hr_posted
-    mock_bot = MagicMock()
-    mock_bot.wait_until_ready = AsyncMock()
-    
-    with patch("discord.ext.tasks.Loop.start") as mock_start:
-        cog = monitor.MonitorCog(bot=mock_bot)
-        
     cog._hr_posted = {"999999_3"} # Game 999999, at-bat index 3 is already posted
     
     # We mock _fetch_live_feed to return a game containing that exact home run play
@@ -263,8 +232,7 @@ async def test_duplicate_hr_alert_prevention_logic():
     cog._fetch_content.assert_not_called()
 
 
-def test_finished_game_skipped_only_after_full_final_pass(temp_state_cog):
-    cog = temp_state_cog
+def test_finished_game_skipped_only_after_full_final_pass(cog):
     final = {"abstract_state": "Final"}
     assert not cog._is_finished(1, {"abstract_state": "Live"})
     assert not cog._is_finished(1, final)            # Final per schedule, but never fully processed
@@ -283,9 +251,7 @@ def test_finished_game_skipped_only_after_full_final_pass(temp_state_cog):
     assert not cog._is_finished(1, {"abstract_state": "Live"})  # e.g. a suspended game resumed
 
 
-@pytest.mark.asyncio
-async def test_milb_game_updates_cached_state(temp_state_cog):
-    cog = temp_state_cog
+async def test_milb_game_updates_cached_state(cog):
     cog._milb_scheduled_games[5] = {"abstract_state": "Preview", "away": "A", "home": "B"}
     cog._fetch_live_feed = AsyncMock(return_value={
         "gameData": {"status": {"abstractGameState": "Final"}},

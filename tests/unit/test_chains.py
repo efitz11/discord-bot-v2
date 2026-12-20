@@ -67,10 +67,8 @@ async def test_pick_players_prefers_fresh(monkeypatch):
 # ── cog ─────────────────────────────────────────────
 
 @pytest.fixture
-def cog(tmp_path, monkeypatch):
+def cog():
     import cogs.quiz as cq
-    monkeypatch.setattr(cq, "QUIZ_STATE_FILE", str(tmp_path / "quiz.json"))
-    monkeypatch.setattr(cq, "CHAINS_RECENT_FILE", str(tmp_path / "recent.json"))
     bot = MagicMock()
     bot.favorite_team, bot.favorite_team_id, bot.favorite_team_full = "WSH", 120, "Washington Nationals"
     bot.mlb_client.get_session = AsyncMock()
