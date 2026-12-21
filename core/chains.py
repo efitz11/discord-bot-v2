@@ -15,6 +15,12 @@ MIN_STOPS = 4                 # chains shorter than this are too easy
 MIN_CAREER_GAMES = {"hitting": 300, "pitching": 150}   # favorite-team mode: skip cup-of-coffee guys
 MIN_CAREER_GAMES_ANY = {"hitting": 700, "pitching": 300}  # any-team mode: recognizable names only
 POOL_SEASONS = 20             # how far back to look for players
+# Favorite-team pool weight = games with the team (pitcher games count double, since
+# pitchers appear in fewer games). Below the minimum is too obscure; the cap keeps
+# franchise icons from showing up every single time.
+PITCHER_GAME_WEIGHT = {"hitting": 1, "pitching": 2}
+MIN_FAVORITE_WEIGHT = 20
+MAX_FAVORITE_WEIGHT = 300
 ANY_TEAM_MIN = {"plateAppearances": 350, "inningsPitched": 100, "gamesPitched": 55}
 
 # Franchises whose abbreviation changed: (team id, last season of the old name, old abbreviation)
@@ -115,23 +121,43 @@ async def team_abbrevs(session) -> dict[int, str]:
     return {t["id"]: t.get("abbreviation", "?") for t in data.get("teams", [])}
 
 
-async def favorite_pool(session, team_id: int, last_season: int) -> dict[int, str]:
-    """Everyone who played for the team in the last POOL_SEASONS seasons: {person id: group}."""
+async def favorite_pool(session, team_id: int, last_season: int) -> dict[int, tuple[str, float]]:
+    """Everyone who played for the team in the last POOL_SEASONS seasons:
+    {person id: (group, weight)}, weighted by games with the team so regulars come up more often."""
     seasons = range(last_season - POOL_SEASONS + 1, last_season + 1)
     rosters = await asyncio.gather(
-        *(_get(session, f"/teams/{team_id}/roster?rosterType=fullSeason&season={y}") for y in seasons),
+        *(_get(session, f"/teams/{team_id}/roster?rosterType=fullSeason&season={y}"
+                        f"&hydrate=person(stats(type=season,group=[hitting,pitching],season={y},sportId=1))")
+          for y in seasons),
         return_exceptions=True)
-    pool = {}
+    groups: dict[int, str] = {}
+    games: dict[int, int] = {}
     for r in rosters:
         if isinstance(r, BaseException):
             continue
-        for p in r.get("roster", []):
-            pool[p["person"]["id"]] = "pitching" if p.get("position", {}).get("code") == "1" else "hitting"
+        for entry in r.get("roster", []):
+            person = entry["person"]
+            group = "pitching" if entry.get("position", {}).get("code") == "1" else "hitting"
+            groups[person["id"]] = group
+            for st in person.get("stats", []):
+                if st.get("group", {}).get("displayName") != group:
+                    continue
+                for sp in st.get("splits", []):
+                    if sp.get("team", {}).get("id") == team_id:
+                        g = sp.get("stat", {})
+                        games[person["id"]] = games.get(person["id"], 0) + int(
+                            g.get("gamesPlayed", g.get("gamesPitched", 0)) or 0)
+    pool = {}
+    for pid, group in groups.items():
+        weight = games.get(pid, 0) * PITCHER_GAME_WEIGHT[group]
+        if weight >= MIN_FAVORITE_WEIGHT:
+            pool[pid] = (group, float(min(weight, MAX_FAVORITE_WEIGHT)))
     return pool
 
 
-async def league_pool(session, last_season: int) -> dict[int, str]:
-    """Regulars from every team in the last POOL_SEASONS seasons: {person id: group}."""
+async def league_pool(session, last_season: int) -> dict[int, tuple[str, float]]:
+    """Regulars from every team in the last POOL_SEASONS seasons:
+    {person id: (group, weight)}, weighted by how many seasons they were a regular."""
     async def season(y: int, group: str):
         return group, await _get(
             session, f"/stats?stats=season&group={group}&season={y}&playerPool=ALL&sportId=1&limit=5000")
@@ -139,20 +165,27 @@ async def league_pool(session, last_season: int) -> dict[int, str]:
     seasons = range(last_season - POOL_SEASONS + 1, last_season + 1)
     results = await asyncio.gather(*(season(y, g) for y in seasons for g in ("hitting", "pitching")),
                                    return_exceptions=True)
-    pool: dict[int, str] = {}
+    pool: dict[int, tuple[str, float]] = {}
     for res in results:
         if isinstance(res, BaseException):
             continue
         group, data = res
         for sp in (data.get("stats") or [{}])[0].get("splits", []):
             s = sp.get("stat", {})
-            if group == "hitting" and int(s.get("plateAppearances", 0) or 0) >= ANY_TEAM_MIN["plateAppearances"]:
-                pool.setdefault(sp["player"]["id"], "hitting")
-            elif group == "pitching" and (
-                    float(s.get("inningsPitched", 0) or 0) >= ANY_TEAM_MIN["inningsPitched"]
-                    or int(s.get("gamesPitched", 0) or 0) >= ANY_TEAM_MIN["gamesPitched"]):
-                pool.setdefault(sp["player"]["id"], "pitching")
+            regular = (int(s.get("plateAppearances", 0) or 0) >= ANY_TEAM_MIN["plateAppearances"]
+                       if group == "hitting" else
+                       float(s.get("inningsPitched", 0) or 0) >= ANY_TEAM_MIN["inningsPitched"]
+                       or int(s.get("gamesPitched", 0) or 0) >= ANY_TEAM_MIN["gamesPitched"])
+            if regular:
+                pid = sp["player"]["id"]
+                g, w = pool.get(pid, (group, 0.0))
+                pool[pid] = (g, w + 1)
     return pool
+
+
+def weighted_order(ids: list[int], weights: dict[int, float], rng: random.Random) -> list[int]:
+    """Random order where higher-weight ids tend to come first (weighted sampling without replacement)."""
+    return sorted(ids, key=lambda i: rng.random() ** (1 / max(weights[i], 1e-9)), reverse=True)
 
 
 async def fetch_player(session, pid: int, group: str, abbrevs: dict[int, str], favorite: str | None):
@@ -167,21 +200,20 @@ async def fetch_player(session, pid: int, group: str, abbrevs: dict[int, str], f
     return {"id": pid, "name": person["fullName"], "chain": chain, "years": years, "pos": pos}
 
 
-async def pick_players(session, pool: dict[int, str], count: int, abbrevs: dict[int, str],
+async def pick_players(session, pool: dict[int, tuple[str, float]], count: int, abbrevs: dict[int, str],
                        favorite: str | None, recent: set[int], rng: random.Random | None = None,
                        max_tries: int = 80) -> list[dict]:
     """Pick `count` qualifying players at random, avoiding recently used ones when possible."""
     rng = rng or random.Random()
-    fresh = [p for p in pool if p not in recent]
-    stale = [p for p in pool if p in recent]
-    rng.shuffle(fresh)
-    rng.shuffle(stale)
+    weights = {pid: w for pid, (_, w) in pool.items()}
+    fresh = weighted_order([p for p in pool if p not in recent], weights, rng)
+    stale = weighted_order([p for p in pool if p in recent], weights, rng)
     candidates = (fresh + stale)[:max_tries]
     chosen: list[dict] = []
     for i in range(0, len(candidates), 8):
         batch = candidates[i:i + 8]
         results = await asyncio.gather(
-            *(fetch_player(session, pid, pool[pid], abbrevs, favorite) for pid in batch),
+            *(fetch_player(session, pid, pool[pid][0], abbrevs, favorite) for pid in batch),
             return_exceptions=True)
         chosen += [r for r in results if isinstance(r, dict)]
         if len(chosen) >= count:
