@@ -57,7 +57,7 @@ async def test_pick_players_prefers_fresh(monkeypatch):
     async def fake_fetch(session, pid, group, abbrevs, favorite):
         return {"id": pid}
     monkeypatch.setattr(chains, "fetch_player", fake_fetch)
-    pool = {i: "hitting" for i in range(10)}
+    pool = {i: ("hitting", 1.0) for i in range(10)}
     got = await chains.pick_players(None, pool, 3, ABBR, "WSH", recent=set(range(7)), rng=random.Random(0))
     assert {p["id"] for p in got} == {7, 8, 9}
     got = await chains.pick_players(None, pool, 5, ABBR, "WSH", recent=set(range(7)), rng=random.Random(0))
@@ -79,7 +79,7 @@ async def test_quiz_chains_command(cog, monkeypatch):
     players = [{"id": i, "name": f"Player {n}", "chain": ["A", "B", "C", "WSH"][:4] + ["X"] * i,
                 "years": {"WSH": [2019]}, "pos": "P"} for i, n in enumerate("ABCDE")]
     monkeypatch.setattr(chains, "team_abbrevs", AsyncMock(return_value=ABBR))
-    monkeypatch.setattr(chains, "favorite_pool", AsyncMock(return_value={i: "hitting" for i in range(5)}))
+    monkeypatch.setattr(chains, "favorite_pool", AsyncMock(return_value={i: ("hitting", 1.0) for i in range(5)}))
     pick = AsyncMock(return_value=players)
     monkeypatch.setattr(chains, "pick_players", pick)
 
@@ -108,3 +108,10 @@ def test_position_splits_pitchers():
     rp = [{"team": {"id": 1}, "stat": {"gamesPitched": 60, "gamesStarted": 2}}]
     assert chains.position("P", rp, "pitching") == "RP"
     assert chains.position("LF", rp, "hitting") == "LF"
+
+
+def test_weighted_order_prefers_heavy():
+    rng = random.Random(0)
+    weights = {1: 300.0, 2: 20.0}
+    firsts = [chains.weighted_order([1, 2], weights, rng)[0] for _ in range(1000)]
+    assert firsts.count(1) > 900
