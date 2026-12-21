@@ -33,8 +33,7 @@ def clock(monkeypatch):
 
 
 @pytest.fixture
-def cog(tmp_path, monkeypatch, clock):
-    monkeypatch.setattr(cfb, "UPSET_STATE_FILE", str(tmp_path / "cfb_upset_state.json"))
+def cog(clock):
     c = cfb.CFBCog(MagicMock())
     c._build_upset_embed = MagicMock(return_value="embed")
     return c
@@ -188,27 +187,23 @@ def _sched(state, kickoff_utc=""):
 
 
 def test_next_fetch_live_game_polls_every_tick():
-    from datetime import datetime
     now = datetime(2026, 10, 3, 21, 0)
     assert cfb._next_upset_fetch({"1": _sched("in"), "2": _sched("pre", "2026-10-04T03:00Z")},
-                                 now, now - cfb.timedelta(hours=6)) is None
+                                 now, now - timedelta(hours=6)) is None
 
 
 def test_next_fetch_waits_for_next_kickoff():
-    from datetime import datetime
     now = datetime(2026, 10, 3, 9, 0)    # ET
     comps = {"1": _sched("post"), "2": _sched("pre", "2026-10-03T19:30Z"), "3": _sched("pre", "2026-10-03T16:00Z")}
-    assert cfb._next_upset_fetch(comps, now, now - cfb.timedelta(hours=6)) == datetime(2026, 10, 3, 12, 0)
+    assert cfb._next_upset_fetch(comps, now, now - timedelta(hours=6)) == datetime(2026, 10, 3, 12, 0)
 
 
 def test_next_fetch_delayed_kickoff_rechecks_soon():
-    from datetime import datetime
     now = datetime(2026, 10, 3, 12, 30)
     comps = {"1": _sched("pre", "2026-10-03T16:00Z")}  # noon ET kickoff, still pregame
-    assert cfb._next_upset_fetch(comps, now, now - cfb.timedelta(hours=6)) == datetime(2026, 10, 3, 12, 40)
+    assert cfb._next_upset_fetch(comps, now, now - timedelta(hours=6)) == datetime(2026, 10, 3, 12, 40)
 
 
 def test_next_fetch_no_games_sleeps_until_rollover():
-    from datetime import datetime
     for now in (datetime(2026, 10, 3, 23, 30), datetime(2026, 10, 4, 2, 0)):
-        assert cfb._next_upset_fetch({}, now, now - cfb.timedelta(hours=6)) == datetime(2026, 10, 4, 6, 0)
+        assert cfb._next_upset_fetch({}, now, now - timedelta(hours=6)) == datetime(2026, 10, 4, 6, 0)
