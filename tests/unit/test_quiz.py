@@ -342,3 +342,14 @@ def test_long_labels_not_padded():
     assert q.max_render_len() >= len(q.render(reveal=True))
     short = make().render().splitlines()[0]
     assert short.startswith("`2005` ")                       # short labels unchanged
+
+
+def test_either_or_answer():
+    q = make("TOR · 2023 INF / 2013 RP · 0.7: Whit Merrifield / Steve Delabar\nNYY · 2014 INF · -0.7: Derek Jeter")
+    assert q.slots[0].hint_levels() == ["W. M. / S. D."]
+    for guess in ("Delabar", "Whit Merrifield", "merrifield", "is it Steve Delabar", "Delabarr"):
+        q2 = make("TOR: Whit Merrifield / Steve Delabar")
+        assert q2.guess(guess, 1) == [0], guess
+    assert q.guess("Steve", 1) == []
+    assert q.guess("Delabar", 1) == [0]
+    assert "**Whit Merrifield / Steve Delabar**" in q.render()

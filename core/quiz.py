@@ -11,7 +11,7 @@ from dataclasses import dataclass, field
 EMBED_LIMIT = 4096
 FUZZY_MIN_LEN = 5
 FUZZY_RATIO = 0.85
-WIDE_LABEL = 24        # labels longer than this go on their own line
+WIDE_LABEL = 30        # labels longer than this go on their own line
 _SUFFIXES = {"jr", "sr", "ii", "iii", "iv", "v"}
 WORDS_FILE = os.getenv("QUIZ_WORDS_FILE", "/usr/share/dict/words")
 _common_words: set[str] | None = None
@@ -74,11 +74,16 @@ class Slot:
         mode a guess must include them too: "RF 2015 Harper"."""
         return [w for m in re.findall(r"\(([^)]*)\)", self.answer) for w in normalize(m).split()]
 
+    def parts(self) -> list[str]:
+        """Either-or answers: "Whit Merrifield / Steve Delabar" -> both names (either one counts)."""
+        return [p.strip() for p in self.name.split(" / ") if normalize(p)] or [self.name]
+
     def hint_levels(self) -> list[str]:
         """Hints revealed in order: the custom hint (if any), then initials."""
-        words = [w for w in self.name.split() if normalize(w) not in _SUFFIXES and normalize(w)]
-        initials = " ".join(normalize(w)[0].upper() + "." for w in words)
-        return ([self.hint] if self.hint else []) + [initials]
+        def initials(name: str) -> str:
+            words = [w for w in name.split() if normalize(w) not in _SUFFIXES and normalize(w)]
+            return " ".join(normalize(w)[0].upper() + "." for w in words)
+        return ([self.hint] if self.hint else []) + [" / ".join(initials(p) for p in self.parts())]
 
     @property
     def tag(self) -> str:
@@ -93,16 +98,19 @@ class Slot:
 
     def full_keys(self) -> set[str]:
         keys = {self.key, normalize(self.name)}
+        keys.update(_strip_suffix(normalize(p)) for p in self.parts())
         keys.update(_strip_suffix(normalize(a)) for a in self.aliases)
         keys.update(normalize(a) for a in self.aliases)
         return {k for k in keys if k}
 
     def last_name_keys(self) -> set[str]:
         """Last name, plus everything after the first name (e.g. 'de la cruz')."""
-        parts = self.key.split()
-        if len(parts) < 2:
-            return set()
-        return {parts[-1], " ".join(parts[1:])}
+        keys = set()
+        for name in self.parts():
+            words = _strip_suffix(normalize(name)).split()
+            if len(words) >= 2:
+                keys |= {words[-1], " ".join(words[1:])}
+        return keys
 
 
 class ParseError(ValueError):
