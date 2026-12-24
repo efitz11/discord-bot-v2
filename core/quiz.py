@@ -113,6 +113,12 @@ class Slot:
         return keys
 
 
+    def to_line(self) -> str:
+        """Back to the paste format: `label: Answer | alias ? hint`."""
+        line = f"{self.label}: " + " | ".join([self.answer] + self.aliases)
+        return line + (f" ? {self.hint}" if self.hint else "")
+
+
 class ParseError(ValueError):
     pass
 
@@ -289,6 +295,32 @@ class Quiz:
 
     def shown_hints(self, i: int) -> str:
         return " · ".join(self.slots[i].hint_levels()[:self.hints.get(i, 0)])
+
+    def to_text(self) -> str:
+        return "\n".join(s.to_line() for s in self.slots)
+
+    def replace_slots(self, new_slots: list[Slot]):
+        """Swap in an edited list, carrying over found answers and revealed hints.
+        A new slot inherits from the old slot with the same player (same label preferred)."""
+        unused = list(range(len(self.slots)))
+        filled: dict[int, int] = {}
+        hints: dict[int, int] = {}
+        for i, new in enumerate(new_slots):
+            same = [j for j in unused if self.slots[j].key == new.key]
+            j = next((j for j in same if self.slots[j].label == new.label), same[0] if same else None)
+            if j is None:
+                continue
+            unused.remove(j)
+            if j in self.filled:
+                filled[i] = self.filled[j]
+            shown = set(self.slots[j].hint_levels()[:self.hints.get(j, 0)])
+            # Reveal up to the last hint that was already visible (e.g. initials stay shown
+            # even if a new custom hint now comes before them).
+            levels = new.hint_levels()
+            count = max((k + 1 for k, h in enumerate(levels) if h in shown), default=0)
+            if count:
+                hints[i] = count
+        self.slots, self.filled, self.hints = new_slots, filled, hints
 
     @property
     def done(self) -> bool:
