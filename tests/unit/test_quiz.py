@@ -405,3 +405,14 @@ async def test_quiz_edit_flow(cog):
     other.response.send_message = AsyncMock()
     await cog.quiz_edit.callback(cog, other)
     assert other.response.send_message.await_args.kwargs.get("ephemeral")
+
+
+def test_quoted_answer_matches_whole_title_only():
+    q = make('#1 · Whitney Houston: "I Will Always Love You"\n#10 · Mary J. Blige: "Real Love"\n'
+             '#4 · Boyz II Men: "In The Still Of The Nite" | In the Still of the Night')
+    assert q.guess("you", 1) == [] and q.guess("love", 1) == []
+    assert q.guess("i will always love you", 1) == [0]
+    assert q.guess("is it Real Love?", 1) == [1]
+    assert q.guess("in the still of the night", 1) == [2]
+    assert q.slots[0].hint_levels() == ["I. W. A. L. Y."]
+    assert '**"I Will Always Love You"**' in q.render()
