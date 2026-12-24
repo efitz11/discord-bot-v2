@@ -353,3 +353,55 @@ def test_either_or_answer():
     assert q.guess("Steve", 1) == []
     assert q.guess("Delabar", 1) == [0]
     assert "**Whit Merrifield / Steve Delabar**" in q.render()
+
+
+def test_to_text_roundtrip():
+    text = "2009: Stephen Strasburg | Stras ? SDSU\n2010: Bryce Harper"
+    q = make(text)
+    assert q.to_text() == "2009: Stephen Strasburg | Stras ? SDSU\n2010: Bryce Harper"
+    assert [s.to_line() for s in parse_list(q.to_text())] == q.to_text().splitlines()
+
+
+def test_replace_slots_keeps_progress_and_hints():
+    q = make("PHI · 1097: Aaron Nola\nATL · 436: Charlie Morton\nWSH · 914: Stephen Strasburg")
+    q.guess("Nola", 7)
+    q.give_hint(2)                                   # initials shown for Strasburg
+    q.replace_slots(parse_list(
+        "PHI · 1097: Aaron Nola ? 2015–26\nATL · 436: Charlie Morton ? 2008–25\n"
+        "WSH · 914: Stephen Strasburg | Stras ? 2010–22\nNYM · 901: Jacob deGrom ? 2014–26"))
+    assert q.filled == {0: 7}
+    assert q.hints == {2: 2}                         # initials still visible (years too)
+    assert q.slots[1].hint_levels() == ["2008–25", "C. M."] and 1 not in q.hints
+    assert q.guess("Stras", 1) == [2]
+
+
+def test_replace_slots_duplicates_match_by_label():
+    q = make("BOS: Mike Napoli\nCLE: Mike Napoli\nHOU: Chris Carter")
+    q.filled = {1: 5}
+    q.replace_slots(parse_list("CLE: Mike Napoli\nBOS: Mike Napoli\nHOU: Chris Carter"))
+    assert q.filled == {0: 5}
+
+
+async def test_quiz_edit_flow(cog):
+    cog.quizzes[5].starter_id = 300
+    await cog.on_message(_msg("soto"))
+    inter = MagicMock()
+    inter.channel_id = 5
+    inter.user.id = 300
+    inter.response.send_modal = AsyncMock()
+    inter.response.send_message = AsyncMock()
+    await cog.quiz_edit.callback(cog, inter)
+    modal = inter.response.send_modal.await_args.args[0]
+    assert modal.answers.default == "1: Juan Soto\n2: Trea Turner"
+    await cog.apply_edit(inter, "New title", "1: Juan Soto ? SD\n2: Trea Turner ? LAD")
+    q = cog.quizzes[5]
+    assert q.title == "New title" and q.filled == {0: 300} and q.slots[1].hint == "LAD"
+    assert "updated" in inter.response.send_message.await_args.args[0]
+
+    other = MagicMock()
+    other.channel_id = 5
+    other.user.id = 999
+    other.permissions.manage_messages = False
+    other.response.send_message = AsyncMock()
+    await cog.quiz_edit.callback(cog, other)
+    assert other.response.send_message.await_args.kwargs.get("ephemeral")

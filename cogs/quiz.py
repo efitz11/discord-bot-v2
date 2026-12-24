@@ -40,6 +40,21 @@ class QuizModal(discord.ui.Modal, title="New list quiz"):
         await self.cog.start_quiz(interaction, str(self.quiz_title), str(self.answers), self.targeted)
 
 
+class QuizEditModal(discord.ui.Modal, title="Edit list quiz"):
+    def __init__(self, cog: "QuizCog", q: Quiz):
+        super().__init__()
+        self.cog = cog
+        self.quiz_title = discord.ui.TextInput(label="Title", default=q.title, max_length=200)
+        self.answers = discord.ui.TextInput(
+            label="Answers (found answers and hints carry over)", style=discord.TextStyle.paragraph,
+            default=q.to_text(), max_length=4000)
+        self.add_item(self.quiz_title)
+        self.add_item(self.answers)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        await self.cog.apply_edit(interaction, str(self.quiz_title), str(self.answers))
+
+
 class QuizCog(commands.Cog):
     quiz = app_commands.Group(name="quiz", description="Sporcle-style list guessing games")
 
@@ -155,6 +170,46 @@ class QuizCog(commands.Cog):
                 f"Only <@{q.starter_id}> (who started it) or a mod can end this quiz.", ephemeral=True)
             return
         await self._finish(interaction.channel, gave_up=True, interaction=interaction)
+
+    @quiz.command(name="edit", description="Edit the running quiz's list (add hints, fix answers)")
+    async def quiz_edit(self, interaction: discord.Interaction):
+        q = self.quizzes.get(interaction.channel_id)
+        if not q:
+            await interaction.response.send_message("No quiz running in this channel.", ephemeral=True)
+            return
+        if interaction.user.id != q.starter_id and not interaction.permissions.manage_messages:
+            await interaction.response.send_message(
+                f"Only <@{q.starter_id}> (who started it) or a mod can edit this quiz.", ephemeral=True)
+            return
+        if len(q.to_text()) > 4000:
+            await interaction.response.send_message(
+                "This list is too long to edit in Discord's text box (4000 characters).", ephemeral=True)
+            return
+        await interaction.response.send_modal(QuizEditModal(self, q))
+
+    async def apply_edit(self, interaction: discord.Interaction, title: str, text: str):
+        cid = interaction.channel_id
+        q = self.quizzes.get(cid)   # re-read: guesses may have landed while the box was open
+        if not q:
+            await interaction.response.send_message("That quiz has ended.", ephemeral=True)
+            return
+        try:
+            slots = parse_list(text)
+        except ParseError as e:
+            await interaction.response.send_message(f"Couldn't read that list: {e}", ephemeral=True)
+            return
+        trial = Quiz(title=title.strip(), slots=slots, starter_id=q.starter_id, targeted=q.targeted)
+        if trial.max_render_len() > EMBED_LIMIT:
+            await interaction.response.send_message("That list is too long to fit on one board.", ephemeral=True)
+            return
+        q.title = title.strip() or q.title
+        q.replace_slots(slots)
+        self._save_state()
+        await interaction.response.send_message(f"✏️ Quiz updated — {q.progress()} found.", ephemeral=True)
+        if q.done:
+            await self._finish(interaction.channel, gave_up=False)
+        else:
+            self._schedule_edit(cid)
 
     @quiz.command(name="board", description="Repost the quiz board at the bottom of the channel")
     async def quiz_board(self, interaction: discord.Interaction):
