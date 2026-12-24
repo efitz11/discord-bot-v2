@@ -64,6 +64,12 @@ class Slot:
     hint: str = ""      # optional custom hint, e.g. "MIL"
 
     @property
+    def exact(self) -> bool:
+        """Answers in quotes (song/movie titles) only match as a whole, never by last word."""
+        a = self.answer.strip()
+        return len(a) > 2 and a[0] in "\"“" and a[-1] in "\"”"
+
+    @property
     def name(self) -> str:
         """The answer without display-only notes in parentheses: "Max Scherzer (2018)" -> "Max Scherzer"."""
         return " ".join(re.sub(r"\([^)]*\)", " ", self.answer).split()) or self.answer
@@ -106,6 +112,8 @@ class Slot:
     def last_name_keys(self) -> set[str]:
         """Last name, plus everything after the first name (e.g. 'de la cruz')."""
         keys = set()
+        if self.exact:
+            return keys
         for name in self.parts():
             words = _strip_suffix(normalize(name)).split()
             if len(words) >= 2:
