@@ -4,27 +4,77 @@ import math
 import asyncio
 import os
 import re
+import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 import aiohttp
 import discord
 from discord import app_commands
 from discord.ext import commands
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from core.visualizer import generate_price_chart, generate_index_chart, generate_market_chart
+from core.visualizer import generate_price_chart, generate_index_chart, generate_market_chart, _dv
 from core.utils import ET_ZONE
 from core.views import OptionView
 
 
 MAP_ZOOM = 8     # base map zoom — each tile ~155km
-RADAR_ZOOM = 7   # max zoom level RainViewer radar supports
 TILE_SIZE = 256
-SCALE = 2 ** (MAP_ZOOM - RADAR_ZOOM)  # 4: one radar tile = 4×4 base-map tiles
 OUTPUT_SIZE = 768  # final image size
+# Radar sources in priority order; both speak the RainViewer v2 API.
+# LibreWXR serves MAP_ZOOM natively with The Weather Channel colors (scheme 4) + snow colors;
+# RainViewer's free tier caps at zoom 7, one color scheme and no snow, so it's only a fallback.
+RADAR_SOURCES = (
+    {"name": "LibreWXR", "meta": "https://api.librewxr.net/public/weather-maps.json",
+     "zoom": 8, "style": "4/1_1", "legend": True, "skip_palette_tiles": False},
+    {"name": "RainViewer", "meta": "https://api.rainviewer.com/public/weather-maps.json",
+     "zoom": 7, "style": "2/1_1", "legend": False, "skip_palette_tiles": True},
+)
+# Legend swatches: The Weather Channel scheme at 10–65 dBZ in 5 dBZ steps (LibreWXR color_table.csv)
+LEGEND_RAIN = ("#01b714", "#088915", "#11651a", "#064307", "#ffee07", "#f8bb08",
+               "#f38b08", "#f07108", "#ea5e09", "#df370a", "#d3100c", "#c00d09")
+LEGEND_SNOW = ("#8fffff", "#7fefff", "#6fdfff", "#5fcfff", "#4fafff", "#3f9fff",
+               "#2f8fff", "#1f7fff", "#0f6fff", "#005fff", "#004fff", "#003fff")
 RADAR_DEFAULT_LAT_LON = (38.8730, -77.0074)  # Nationals Park, Washington DC
-RADAR_OPACITY = 0.6  # 0–1; lower lets more of the base map show through precipitation
+RADAR_OPACITY = 1.0  # 0–1; roads/labels are drawn on top, so radar can be fully opaque
+# Esri layers: unlabeled base under the radar, transparent roads + place names over it (note {y}/{x} order)
+_ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services"
+BASE_TILE_URL = _ESRI + "/Canvas/World_Light_Gray_Base/MapServer/tile/{z}/{y}/{x}"
+ROADS_TILE_URL = _ESRI + "/Reference/World_Transportation/MapServer/tile/{z}/{y}/{x}"
+LABELS_TILE_URL = _ESRI + "/Reference/World_Boundaries_and_Places/MapServer/tile/{z}/{y}/{x}"
 GRID = 5  # fetch 5×5 tiles then crop to center on the exact query point
+
+
+def _draw_location_marker(img: Image.Image, x: int, y: int) -> None:
+    """Black/white target at (x, y), visible over any radar color."""
+    draw = ImageDraw.Draw(img)
+    for r, color in ((6, "black"), (5, "white"), (3, "black")):
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+
+
+def _draw_radar_legend(img: Image.Image) -> Image.Image:
+    """Rain/snow intensity key in the bottom-left corner."""
+    font = _dv("DejaVuSans-Bold.ttf", 12)
+    small = _dv("DejaVuSans.ttf", 11)
+    swatch_w, swatch_h, label_w, pad, gap = 12, 10, 40, 8, 5
+    bar_w = swatch_w * len(LEGEND_RAIN)
+    panel_w = pad * 2 + label_w + bar_w
+    panel_h = pad * 2 + swatch_h * 2 + gap + 14
+    x0, y0 = 10, img.height - panel_h - 10
+
+    layer = Image.new('RGBA', img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    draw.rounded_rectangle((x0, y0, x0 + panel_w, y0 + panel_h), radius=6, fill=(255, 255, 255, 215))
+    for row, (label, colors) in enumerate((("Rain", LEGEND_RAIN), ("Snow", LEGEND_SNOW))):
+        ry = y0 + pad + row * (swatch_h + gap)
+        draw.text((x0 + pad, ry + swatch_h / 2), label, font=font, fill="black", anchor="lm")
+        for i, color in enumerate(colors):
+            sx = x0 + pad + label_w + i * swatch_w
+            draw.rectangle((sx, ry, sx + swatch_w - 1, ry + swatch_h - 1), fill=color)
+    ty = y0 + pad + 2 * swatch_h + gap + 2
+    draw.text((x0 + pad + label_w, ty), "Light", font=small, fill="#333333", anchor="lt")
+    draw.text((x0 + pad + label_w + bar_w, ty), "Heavy", font=small, fill="#333333", anchor="rt")
+    return Image.alpha_composite(img, layer)
 
 
 def _lat_lon_to_pixel(lat: float, lon: float, zoom: int) -> tuple[float, float]:
@@ -705,28 +755,7 @@ class ExtendedSlash(commands.Cog):
             lon = float(geo_data[0]['lon'])
             display_name = geo_data[0].get('display_name', location).split(',')[0].strip()
 
-        # 2. Get latest RainViewer radar frame
-        try:
-            async with session.get("https://api.rainviewer.com/public/weather-maps.json") as resp:
-                rv_data = await resp.json() if resp.status == 200 else {}
-        except Exception as e:
-            await interaction.followup.send(f"Error fetching radar data: {e}")
-            return
-
-        past_frames = rv_data.get('radar', {}).get('past', [])
-        if not past_frames:
-            await interaction.followup.send("Radar data is currently unavailable.")
-            return
-
-        rv_host = rv_data['host']
-        frame = past_frames[-1]
-        rv_path = frame['path']
-        from datetime import timezone
-        radar_age_secs = int(datetime.now(tz=timezone.utc).timestamp()) - frame['time']
-        radar_age_mins = radar_age_secs // 60
-        radar_ts = f"{radar_age_mins} minute{'s' if radar_age_mins != 1 else ''} ago"
-
-        # 3. Compute center tile and exact sub-tile pixel position of the query point
+        # 2. Compute center tile and exact sub-tile pixel position of the query point
         gx, gy = _lat_lon_to_pixel(lat, lon, MAP_ZOOM)  # global pixel at MAP_ZOOM
         cx = int(gx // TILE_SIZE)
         cy = int(gy // TILE_SIZE)
@@ -734,81 +763,128 @@ class ExtendedSlash(commands.Cog):
         # Fetch a GRID×GRID tile canvas so we have enough room to crop centered on (gx, gy)
         half = GRID // 2  # 2 for a 5×5 grid
         map_offsets = [(dx, dy) for dy in range(-half, half + 1) for dx in range(-half, half + 1)]
+        canvas_size = TILE_SIZE * GRID  # 1280×1280
+        x0_px, y0_px = (cx - half) * TILE_SIZE, (cy - half) * TILE_SIZE  # canvas top-left, global px
 
-        # Radar: find which RADAR_ZOOM tiles cover the full GRID×GRID map extent
-        rx_min = (cx - half) // SCALE
-        rx_max = (cx + half) // SCALE
-        ry_min = (cy - half) // SCALE
-        ry_max = (cy + half) // SCALE
-        radar_offsets = [(rx, ry) for ry in range(ry_min, ry_max + 1) for rx in range(rx_min, rx_max + 1)]
+        def age_text(epoch_secs):
+            mins = max(0, int(time.time() - epoch_secs) // 60)
+            return f"{mins} minute{'s' if mins != 1 else ''} ago"
 
         # Use a dedicated session with a higher connector limit for concurrent tile fetching
         connector = aiohttp.TCPConnector(limit=50)
         async with aiohttp.ClientSession(connector=connector) as tile_session:
-            async def fetch(url):
+            async def fetch(url, timeout=10):
                 try:
-                    async with tile_session.get(url, headers={"User-Agent": "discord-bot/1.0"}, timeout=aiohttp.ClientTimeout(total=10)) as resp:
+                    async with tile_session.get(url, headers={"User-Agent": "discord-bot/1.0"}, timeout=aiohttp.ClientTimeout(total=timeout)) as resp:
                         if resp.status == 200:
                             return await resp.read()
                 except Exception:
                     pass
                 return None
 
-            map_tasks = [fetch(f"https://tile.openstreetmap.org/{MAP_ZOOM}/{cx+dx}/{cy+dy}.png") for dx, dy in map_offsets]
-            radar_tasks = [fetch(f"{rv_host}{rv_path}/256/{RADAR_ZOOM}/{rx}/{ry}/2/1_1.png") for rx, ry in radar_offsets]
+            def map_layer(url_fmt):
+                return asyncio.gather(*[
+                    fetch(url_fmt.format(z=MAP_ZOOM, x=cx + dx, y=cy + dy)) for dx, dy in map_offsets
+                ])
 
-            map_results, radar_results = await asyncio.gather(
-                asyncio.gather(*map_tasks),
-                asyncio.gather(*radar_tasks),
+            async def fetch_radar(src):
+                """Radar tiles from a RainViewer-compatible source, stitched, scaled and cropped to the canvas.
+                Returns (image, age text) or None if the source is unavailable."""
+                meta_raw = await fetch(src["meta"], timeout=6)
+                try:
+                    meta = json.loads(meta_raw) if meta_raw else {}
+                except Exception:
+                    meta = {}
+                past_frames = meta.get('radar', {}).get('past', [])
+                if not past_frames or 'host' not in meta:
+                    return None
+                frame = past_frames[-1]
+                scale = 2 ** (MAP_ZOOM - src["zoom"])  # radar tiles per base-map tile, per axis
+                rx_min, rx_max = (cx - half) // scale, (cx + half) // scale
+                ry_min, ry_max = (cy - half) // scale, (cy + half) // scale
+                offsets = [(rx, ry) for ry in range(ry_min, ry_max + 1) for rx in range(rx_min, rx_max + 1)]
+                results = await asyncio.gather(*[
+                    fetch(f"{meta['host']}{frame['path']}/256/{src['zoom']}/{rx}/{ry}/{src['style']}.png")
+                    for rx, ry in offsets
+                ])
+                if not any(results):
+                    return None
+
+                def assemble():
+                    r_cols, r_rows = rx_max - rx_min + 1, ry_max - ry_min + 1
+                    canvas = Image.new('RGBA', (r_cols * TILE_SIZE, r_rows * TILE_SIZE), (0, 0, 0, 0))
+                    for (rx, ry), data in zip(offsets, results):
+                        if data:
+                            tile = Image.open(io.BytesIO(data))
+                            if src["skip_palette_tiles"] and tile.mode == 'P':  # RainViewer error tile
+                                continue
+                            canvas.paste(tile.convert('RGBA'), ((rx - rx_min) * TILE_SIZE, (ry - ry_min) * TILE_SIZE))
+                    if scale > 1:  # smooth upscale; NEAREST leaves stair-stepped edges
+                        canvas = canvas.resize((r_cols * TILE_SIZE * scale, r_rows * TILE_SIZE * scale), Image.Resampling.BILINEAR)
+                    crop_x = ((cx - half) - rx_min * scale) * TILE_SIZE
+                    crop_y = ((cy - half) - ry_min * scale) * TILE_SIZE
+                    return canvas.crop((crop_x, crop_y, crop_x + canvas_size, crop_y + canvas_size))
+
+                img = await asyncio.get_event_loop().run_in_executor(None, assemble)
+                return img, age_text(frame['time'])
+
+            async def radar_with_fallback():
+                for src in RADAR_SOURCES:
+                    result = await fetch_radar(src)
+                    if result:
+                        return src, result
+                    print(f"[radar] {src['name']} unavailable, trying next source")
+                return None
+
+            map_results, roads_results, labels_results, radar = await asyncio.gather(
+                map_layer(BASE_TILE_URL),
+                map_layer(ROADS_TILE_URL),
+                map_layer(LABELS_TILE_URL),
+                radar_with_fallback(),
             )
 
-        # 4. Build composite in executor
+        if not radar:
+            await interaction.followup.send("Radar data is currently unavailable.")
+            return
+        radar_src, (radar_overlay, radar_ts) = radar
+
+        # 3. Build composite in executor
         loop = asyncio.get_event_loop()
 
         def build_image():
-            canvas_size = TILE_SIZE * GRID  # 1280×1280
+            def stitch(results, background):
+                img = Image.new('RGBA', (canvas_size, canvas_size), background)
+                for i, (dx, dy) in enumerate(map_offsets):
+                    if results[i]:
+                        tile = Image.open(io.BytesIO(results[i])).convert('RGBA')
+                        img.paste(tile, ((dx + half) * TILE_SIZE, (dy + half) * TILE_SIZE))
+                return img
 
-            # Stitch base map
-            base_img = Image.new('RGBA', (canvas_size, canvas_size), (180, 180, 180, 255))
-            for i, (dx, dy) in enumerate(map_offsets):
-                if map_results[i]:
-                    tile = Image.open(io.BytesIO(map_results[i])).convert('RGBA')
-                    base_img.paste(tile, ((dx + half) * TILE_SIZE, (dy + half) * TILE_SIZE))
+            # Stitch base map (no labels) plus transparent roads/labels layers drawn over the radar
+            base_img = stitch(map_results, (180, 180, 180, 255))
+            roads_img = stitch(roads_results, (0, 0, 0, 0))
+            labels_img = stitch(labels_results, (0, 0, 0, 0))
 
-            # Stitch radar tiles at RADAR_ZOOM, scale up and align with base map canvas
-            r_cols = rx_max - rx_min + 1
-            r_rows = ry_max - ry_min + 1
-            radar_canvas = Image.new('RGBA', (r_cols * TILE_SIZE, r_rows * TILE_SIZE), (0, 0, 0, 0))
-            for i, (rx, ry) in enumerate(radar_offsets):
-                if radar_results[i]:
-                    tile = Image.open(io.BytesIO(radar_results[i]))
-                    if tile.mode == 'P':  # palette-mode = RainViewer error tile, skip it
-                        continue
-                    radar_canvas.paste(tile.convert('RGBA'), ((rx - rx_min) * TILE_SIZE, (ry - ry_min) * TILE_SIZE))
+            overlay = radar_overlay
+            if RADAR_OPACITY < 1.0:
+                overlay = overlay.copy()
+                overlay.putalpha(overlay.getchannel('A').point(lambda a: int(a * RADAR_OPACITY)))
 
-            radar_scaled = radar_canvas.resize(
-                (r_cols * TILE_SIZE * SCALE, r_rows * TILE_SIZE * SCALE),
-                Image.NEAREST
-            )
-
-            # Crop radar to align with the base map canvas top-left corner
-            crop_x_px = ((cx - half) - rx_min * SCALE) * TILE_SIZE
-            crop_y_px = ((cy - half) - ry_min * SCALE) * TILE_SIZE
-            radar_overlay = radar_scaled.crop((crop_x_px, crop_y_px, crop_x_px + canvas_size, crop_y_px + canvas_size))
-
-            # Make precipitation semi-transparent so map labels/cities stay visible
-            alpha = radar_overlay.getchannel('A').point(lambda a: int(a * RADAR_OPACITY))
-            radar_overlay.putalpha(alpha)
-
-            composited = Image.alpha_composite(base_img, radar_overlay)
+            composited = Image.alpha_composite(base_img, overlay)
+            composited = Image.alpha_composite(composited, roads_img)
+            composited = Image.alpha_composite(composited, labels_img)
 
             # Crop the large canvas to OUTPUT_SIZE centered on the exact query pixel
-            qx = int(gx - (cx - half) * TILE_SIZE)
-            qy = int(gy - (cy - half) * TILE_SIZE)
+            qx = int(gx - x0_px)
+            qy = int(gy - y0_px)
             half_out = OUTPUT_SIZE // 2
             left = max(0, min(qx - half_out, canvas_size - OUTPUT_SIZE))
             top  = max(0, min(qy - half_out, canvas_size - OUTPUT_SIZE))
             composited = composited.crop((left, top, left + OUTPUT_SIZE, top + OUTPUT_SIZE))
+
+            _draw_location_marker(composited, qx - left, qy - top)
+            if radar_src["legend"]:
+                composited = _draw_radar_legend(composited)
 
             buf = io.BytesIO()
             composited.convert('RGB').save(buf, format='JPEG', quality=85)
@@ -827,7 +903,7 @@ class ExtendedSlash(commands.Cog):
             color=discord.Color.blue()
         )
         embed.set_image(url="attachment://radar.jpg")
-        embed.set_footer(text=f"Base map: OpenStreetMap · Radar: RainViewer · Updated {radar_ts}")
+        embed.set_footer(text=f"Map: Esri, HERE, Garmin, © OpenStreetMap contributors · Radar: {radar_src['name']} · Updated {radar_ts}")
 
         await interaction.followup.send(embed=embed, file=discord.File(buf, filename="radar.jpg"))
 
