@@ -91,39 +91,6 @@ class OptionView(ExpiringView):
             self.add_item(_OptionButton(key, label, active=(key == current), row=i // per_row))
 
 
-class ToggleView(ExpiringView):
-    """A single button that cycles through states (e.g. zoom in / zoom out),
-    re-rendering the message on each click.
-
-    states: {key: button label shown while in that state}, in cycle order.
-    """
-    def __init__(self, states: Mapping[str, str], current: str,
-                 render: Callable[[str], Awaitable], timeout: float = 600):
-        super().__init__(timeout=timeout)
-        self.states = dict(states)
-        self.render = render
-        self.button = discord.ui.Button(style=discord.ButtonStyle.secondary)
-        self.button.callback = self._toggle
-        self.add_item(self.button)
-        self._set_state(current)
-
-    def _set_state(self, key: str):
-        self.current = key
-        self.button.label = self.states[key]
-
-    async def _toggle(self, interaction: discord.Interaction):
-        await interaction.response.defer()
-        keys = list(self.states)
-        target = keys[(keys.index(self.current) + 1) % len(keys)]
-        result = await self.render(target)
-        if isinstance(result, str):
-            await interaction.followup.send(result, ephemeral=True)
-            return
-        embeds, file = result
-        self._set_state(target)
-        await self._rerender(interaction, embeds, file)
-
-
 class PagerView(ExpiringView):
     """◀ [label] ▶ buttons stepping through pages 1..total (at-bats, innings…).
 
