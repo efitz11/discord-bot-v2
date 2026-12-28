@@ -15,20 +15,20 @@ from PIL import Image, ImageDraw
 
 from core.visualizer import generate_price_chart, generate_index_chart, generate_market_chart, _dv
 from core.utils import ET_ZONE
-from core.views import OptionView
+from core.views import OptionView, ToggleView
 
 
-MAP_ZOOM = 8     # base map zoom — each tile ~155km
+RADAR_ZOOMS = {"in": 9, "out": 8}  # map zoom for the default (zoomed-in) view and the "− Zoom out" button
 TILE_SIZE = 256
 OUTPUT_SIZE = 768  # final image size
 # Radar sources in priority order; both speak the RainViewer v2 API.
-# LibreWXR serves MAP_ZOOM natively with The Weather Channel colors (scheme 4) + snow colors;
+# LibreWXR serves up to zoom 12 with The Weather Channel colors (scheme 4) + snow colors;
 # RainViewer's free tier caps at zoom 7, one color scheme and no snow, so it's only a fallback.
 RADAR_SOURCES = (
     {"name": "LibreWXR", "meta": "https://api.librewxr.net/public/weather-maps.json",
-     "zoom": 8, "style": "4/1_1", "legend": True, "skip_palette_tiles": False},
+     "max_zoom": 12, "style": "4/1_1", "legend": True, "skip_palette_tiles": False},
     {"name": "RainViewer", "meta": "https://api.rainviewer.com/public/weather-maps.json",
-     "zoom": 7, "style": "2/1_1", "legend": False, "skip_palette_tiles": True},
+     "max_zoom": 7, "style": "2/1_1", "legend": False, "skip_palette_tiles": True},
 )
 # Legend swatches: The Weather Channel scheme at 10–65 dBZ in 5 dBZ steps (LibreWXR color_table.csv)
 LEGEND_RAIN = ("#01b714", "#088915", "#11651a", "#064307", "#ffee07", "#f8bb08",
@@ -755,8 +755,22 @@ class ExtendedSlash(commands.Cog):
             lon = float(geo_data[0]['lon'])
             display_name = geo_data[0].get('display_name', location).split(',')[0].strip()
 
-        # 2. Compute center tile and exact sub-tile pixel position of the query point
-        gx, gy = _lat_lon_to_pixel(lat, lon, MAP_ZOOM)  # global pixel at MAP_ZOOM
+        result = await self._render_radar(lat, lon, display_name, RADAR_ZOOMS["in"])
+        if isinstance(result, str):
+            await interaction.followup.send(result)
+            return
+        embed, file = result
+        view = ToggleView(
+            {"in": "− Zoom out", "out": "+ Zoom in"}, "in",
+            lambda key: self._render_radar(lat, lon, display_name, RADAR_ZOOMS[key]),
+        )
+        view.message = await interaction.followup.send(embed=embed, file=file, view=view)
+
+    async def _render_radar(self, lat: float, lon: float, display_name: str, zoom: int):
+        """Radar map centered on (lat, lon) at the given map zoom.
+        Returns (embed, file) or an error string."""
+        # Compute center tile and exact sub-tile pixel position of the query point
+        gx, gy = _lat_lon_to_pixel(lat, lon, zoom)  # global pixel at this zoom
         cx = int(gx // TILE_SIZE)
         cy = int(gy // TILE_SIZE)
 
@@ -784,7 +798,7 @@ class ExtendedSlash(commands.Cog):
 
             def map_layer(url_fmt):
                 return asyncio.gather(*[
-                    fetch(url_fmt.format(z=MAP_ZOOM, x=cx + dx, y=cy + dy)) for dx, dy in map_offsets
+                    fetch(url_fmt.format(z=zoom, x=cx + dx, y=cy + dy)) for dx, dy in map_offsets
                 ])
 
             async def fetch_radar(src):
@@ -799,12 +813,13 @@ class ExtendedSlash(commands.Cog):
                 if not past_frames or 'host' not in meta:
                     return None
                 frame = past_frames[-1]
-                scale = 2 ** (MAP_ZOOM - src["zoom"])  # radar tiles per base-map tile, per axis
+                radar_zoom = min(zoom, src["max_zoom"])
+                scale = 2 ** (zoom - radar_zoom)  # base-map tiles per radar tile, per axis
                 rx_min, rx_max = (cx - half) // scale, (cx + half) // scale
                 ry_min, ry_max = (cy - half) // scale, (cy + half) // scale
                 offsets = [(rx, ry) for ry in range(ry_min, ry_max + 1) for rx in range(rx_min, rx_max + 1)]
                 results = await asyncio.gather(*[
-                    fetch(f"{meta['host']}{frame['path']}/256/{src['zoom']}/{rx}/{ry}/{src['style']}.png")
+                    fetch(f"{meta['host']}{frame['path']}/256/{radar_zoom}/{rx}/{ry}/{src['style']}.png")
                     for rx, ry in offsets
                 ])
                 if not any(results):
@@ -844,8 +859,7 @@ class ExtendedSlash(commands.Cog):
             )
 
         if not radar:
-            await interaction.followup.send("Radar data is currently unavailable.")
-            return
+            return "Radar data is currently unavailable."
         radar_src, (radar_overlay, radar_ts) = radar
 
         # 3. Build composite in executor
@@ -895,8 +909,7 @@ class ExtendedSlash(commands.Cog):
             buf = await loop.run_in_executor(None, build_image)
         except Exception as e:
             print(f"[radar] build_image error: {e}")
-            await interaction.followup.send("Error generating radar image.")
-            return
+            return "Error generating radar image."
 
         embed = discord.Embed(
             title=f"🌧️ Radar — {display_name}",
@@ -904,8 +917,7 @@ class ExtendedSlash(commands.Cog):
         )
         embed.set_image(url="attachment://radar.jpg")
         embed.set_footer(text=f"Map: Esri, HERE, Garmin, © OpenStreetMap contributors · Radar: {radar_src['name']} · Updated {radar_ts}")
-
-        await interaction.followup.send(embed=embed, file=discord.File(buf, filename="radar.jpg"))
+        return embed, discord.File(buf, filename="radar.jpg")
 
     @app_commands.command(name="polymarket", description="Search Polymarket prediction markets for current odds")
     @app_commands.describe(search="Keyword to search for (e.g. 'fed rate', 'election', 'nba finals')")
