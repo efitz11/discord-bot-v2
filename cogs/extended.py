@@ -15,11 +15,14 @@ from PIL import Image, ImageDraw
 
 from core.visualizer import generate_price_chart, generate_index_chart, generate_market_chart, _dv
 from core.utils import ET_ZONE
-from core.views import OptionView
+from core.views import OptionView, ExpiringView
 
 
 RADAR_ZOOM_LEVELS = (7, 8, 9)  # map zooms for the "Zoom level 1/2/3" buttons, wide → close
 RADAR_DEFAULT_ZOOM = 9
+RADAR_ANIM_FRAMES = 12        # past frames in the animated GIF (10 min apart → ~2 hours)
+RADAR_ANIM_FRAME_MS = 250     # per-frame delay
+RADAR_ANIM_HOLD_MS = 1500     # pause on the newest frame before looping
 TILE_SIZE = 256
 OUTPUT_SIZE = 768  # final image size
 # Radar sources in priority order; both speak the RainViewer v2 API.
@@ -51,6 +54,70 @@ def _draw_location_marker(img: Image.Image, x: int, y: int) -> None:
     draw = ImageDraw.Draw(img)
     for r, color in ((6, "black"), (5, "white"), (3, "black")):
         draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+
+
+def _draw_frame_time(img: Image.Image, epoch_secs: int) -> Image.Image:
+    """Frame timestamp (Eastern) in the top-left corner of an animation frame."""
+    text = datetime.fromtimestamp(epoch_secs, ET_ZONE).strftime("%-I:%M %p ET")
+    font = _dv("DejaVuSans-Bold.ttf", 14)
+    layer = Image.new('RGBA', img.size, (0, 0, 0, 0))
+    draw = ImageDraw.Draw(layer)
+    x0, y0, x1, y1 = draw.textbbox((18, 18), text, font=font)
+    draw.rounded_rectangle((x0 - 8, y0 - 6, x1 + 8, y1 + 6), radius=6, fill=(255, 255, 255, 215))
+    draw.text((18, 18), text, font=font, fill="black")
+    return Image.alpha_composite(img, layer)
+
+
+def _save_gif(buf: io.BytesIO, frames: list[Image.Image]) -> None:
+    """Write RGB frames as a looping GIF sharing one palette (smaller file, no color flicker)."""
+    thumb = 192
+    montage = Image.new('RGB', (thumb * len(frames), thumb))
+    for i, f in enumerate(frames):
+        montage.paste(f.resize((thumb, thumb), Image.Resampling.NEAREST), (i * thumb, 0))
+    palette = montage.quantize(colors=256, method=Image.Quantize.MEDIANCUT)
+    pframes = [f.quantize(palette=palette, dither=Image.Dither.NONE) for f in frames]
+    durations = [RADAR_ANIM_FRAME_MS] * (len(pframes) - 1) + [RADAR_ANIM_HOLD_MS]
+    pframes[0].save(buf, format='GIF', save_all=True, append_images=pframes[1:],
+                    duration=durations, loop=0)
+
+
+class RadarView(ExpiringView):
+    """Zoom level 1/2/3 buttons plus an Animate toggle; the active choices are highlighted.
+    render(zoom, animate) returns (embed, file) or an error string."""
+    def __init__(self, render, timeout: float = 600):
+        super().__init__(timeout=timeout)
+        self.render = render
+        self.zoom, self.animate = RADAR_DEFAULT_ZOOM, False
+        self._layout()
+
+    def _layout(self):
+        self.clear_items()
+        for i, z in enumerate(RADAR_ZOOM_LEVELS, start=1):
+            btn = discord.ui.Button(
+                label=f"Zoom level {i}",
+                style=discord.ButtonStyle.primary if z == self.zoom else discord.ButtonStyle.secondary,
+            )
+            btn.callback = lambda interaction, z=z: self._select(interaction, z, self.animate)
+            self.add_item(btn)
+        anim = discord.ui.Button(
+            label="▶ Animate",
+            style=discord.ButtonStyle.primary if self.animate else discord.ButtonStyle.secondary,
+        )
+        anim.callback = lambda interaction: self._select(interaction, self.zoom, not self.animate)
+        self.add_item(anim)
+
+    async def _select(self, interaction: discord.Interaction, zoom: int, animate: bool):
+        await interaction.response.defer()
+        if (zoom, animate) == (self.zoom, self.animate):
+            return
+        result = await self.render(zoom, animate)
+        if isinstance(result, str):
+            await interaction.followup.send(result, ephemeral=True)
+            return
+        embed, file = result
+        self.zoom, self.animate = zoom, animate
+        self._layout()
+        await self._rerender(interaction, embed, file)
 
 
 def _draw_radar_legend(img: Image.Image) -> Image.Image:
@@ -756,21 +823,17 @@ class ExtendedSlash(commands.Cog):
             lon = float(geo_data[0]['lon'])
             display_name = geo_data[0].get('display_name', location).split(',')[0].strip()
 
-        result = await self._render_radar(lat, lon, display_name, RADAR_DEFAULT_ZOOM)
+        view = RadarView(lambda zoom, animate: self._render_radar(lat, lon, display_name, zoom, animate))
+        result = await view.render(RADAR_DEFAULT_ZOOM, False)
         if isinstance(result, str):
             await interaction.followup.send(result)
             return
         embed, file = result
-        view = OptionView(
-            {str(z): f"Zoom level {i}" for i, z in enumerate(RADAR_ZOOM_LEVELS, start=1)},
-            str(RADAR_DEFAULT_ZOOM),
-            lambda zoom: self._render_radar(lat, lon, display_name, int(zoom)),
-        )
         view.message = await interaction.followup.send(embed=embed, file=file, view=view)
 
-    async def _render_radar(self, lat: float, lon: float, display_name: str, zoom: int):
-        """Radar map centered on (lat, lon) at the given map zoom.
-        Returns (embed, file) or an error string."""
+    async def _render_radar(self, lat: float, lon: float, display_name: str, zoom: int, animate: bool = False):
+        """Radar map centered on (lat, lon) at the given map zoom: a JPEG of the latest frame,
+        or an animated GIF of the recent past frames. Returns (embed, file) or an error string."""
         # Compute center tile and exact sub-tile pixel position of the query point
         gx, gy = _lat_lon_to_pixel(lat, lon, zoom)  # global pixel at this zoom
         cx = int(gx // TILE_SIZE)
@@ -782,9 +845,14 @@ class ExtendedSlash(commands.Cog):
         canvas_size = TILE_SIZE * GRID  # 1280×1280
         x0_px, y0_px = (cx - half) * TILE_SIZE, (cy - half) * TILE_SIZE  # canvas top-left, global px
 
-        def age_text(epoch_secs):
-            mins = max(0, int(time.time() - epoch_secs) // 60)
-            return f"{mins} minute{'s' if mins != 1 else ''} ago"
+        # Output window: OUTPUT_SIZE square centered on the query point (canvas px, then global px)
+        qx, qy = int(gx - x0_px), int(gy - y0_px)
+        half_out = OUTPUT_SIZE // 2
+        left = max(0, min(qx - half_out, canvas_size - OUTPUT_SIZE))
+        top = max(0, min(qy - half_out, canvas_size - OUTPUT_SIZE))
+        out_gx, out_gy = x0_px + left, y0_px + top
+
+        loop = asyncio.get_running_loop()
 
         # Use a dedicated session with a higher connector limit for concurrent tile fetching
         connector = aiohttp.TCPConnector(limit=50)
@@ -804,8 +872,8 @@ class ExtendedSlash(commands.Cog):
                 ])
 
             async def fetch_radar(src):
-                """Radar tiles from a RainViewer-compatible source, stitched, scaled and cropped to the canvas.
-                Returns (image, age text) or None if the source is unavailable."""
+                """Radar frames from a RainViewer-compatible source as OUTPUT_SIZE images aligned
+                to the output window. Returns [(image, epoch_secs)] oldest → newest, or None."""
                 meta_raw = await fetch(src["meta"], timeout=6)
                 try:
                     meta = json.loads(meta_raw) if meta_raw else {}
@@ -814,20 +882,22 @@ class ExtendedSlash(commands.Cog):
                 past_frames = meta.get('radar', {}).get('past', [])
                 if not past_frames or 'host' not in meta:
                     return None
-                frame = past_frames[-1]
+                frames = past_frames[-RADAR_ANIM_FRAMES:] if animate else past_frames[-1:]
                 radar_zoom = min(zoom, src["max_zoom"])
                 scale = 2 ** (zoom - radar_zoom)  # base-map tiles per radar tile, per axis
-                rx_min, rx_max = (cx - half) // scale, (cx + half) // scale
-                ry_min, ry_max = (cy - half) // scale, (cy + half) // scale
+                span = TILE_SIZE * scale  # map-zoom pixels covered by one radar tile
+                rx_min, rx_max = out_gx // span, (out_gx + OUTPUT_SIZE - 1) // span
+                ry_min, ry_max = out_gy // span, (out_gy + OUTPUT_SIZE - 1) // span
                 offsets = [(rx, ry) for ry in range(ry_min, ry_max + 1) for rx in range(rx_min, rx_max + 1)]
-                results = await asyncio.gather(*[
-                    fetch(f"{meta['host']}{frame['path']}/256/{radar_zoom}/{rx}/{ry}/{src['style']}.png")
-                    for rx, ry in offsets
+                per_frame = await asyncio.gather(*[
+                    asyncio.gather(*[
+                        fetch(f"{meta['host']}{frame['path']}/256/{radar_zoom}/{rx}/{ry}/{src['style']}.png")
+                        for rx, ry in offsets
+                    ])
+                    for frame in frames
                 ])
-                if not any(results):
-                    return None
 
-                def assemble():
+                def assemble(results):
                     r_cols, r_rows = rx_max - rx_min + 1, ry_max - ry_min + 1
                     canvas = Image.new('RGBA', (r_cols * TILE_SIZE, r_rows * TILE_SIZE), (0, 0, 0, 0))
                     for (rx, ry), data in zip(offsets, results):
@@ -837,13 +907,15 @@ class ExtendedSlash(commands.Cog):
                                 continue
                             canvas.paste(tile.convert('RGBA'), ((rx - rx_min) * TILE_SIZE, (ry - ry_min) * TILE_SIZE))
                     if scale > 1:  # smooth upscale; NEAREST leaves stair-stepped edges
-                        canvas = canvas.resize((r_cols * TILE_SIZE * scale, r_rows * TILE_SIZE * scale), Image.Resampling.BILINEAR)
-                    crop_x = ((cx - half) - rx_min * scale) * TILE_SIZE
-                    crop_y = ((cy - half) - ry_min * scale) * TILE_SIZE
-                    return canvas.crop((crop_x, crop_y, crop_x + canvas_size, crop_y + canvas_size))
+                        canvas = canvas.resize((r_cols * span, r_rows * span), Image.Resampling.BILINEAR)
+                    crop_x, crop_y = out_gx - rx_min * span, out_gy - ry_min * span
+                    return canvas.crop((crop_x, crop_y, crop_x + OUTPUT_SIZE, crop_y + OUTPUT_SIZE))
 
-                img = await asyncio.get_event_loop().run_in_executor(None, assemble)
-                return img, age_text(frame['time'])
+                def assemble_all():
+                    return [(assemble(r), f['time']) for f, r in zip(frames, per_frame) if any(r)]
+
+                imgs = await loop.run_in_executor(None, assemble_all)
+                return imgs or None
 
             async def radar_with_fallback():
                 for src in RADAR_SOURCES:
@@ -862,64 +934,63 @@ class ExtendedSlash(commands.Cog):
 
         if not radar:
             return "Radar data is currently unavailable."
-        radar_src, (radar_overlay, radar_ts) = radar
+        radar_src, radar_frames = radar
 
-        # 3. Build composite in executor
-        loop = asyncio.get_event_loop()
-
-        def build_image():
+        def build():
             def stitch(results, background):
                 img = Image.new('RGBA', (canvas_size, canvas_size), background)
                 for i, (dx, dy) in enumerate(map_offsets):
                     if results[i]:
                         tile = Image.open(io.BytesIO(results[i])).convert('RGBA')
                         img.paste(tile, ((dx + half) * TILE_SIZE, (dy + half) * TILE_SIZE))
-                return img
+                return img.crop((left, top, left + OUTPUT_SIZE, top + OUTPUT_SIZE))
 
-            # Stitch base map (no labels) plus transparent roads/labels layers drawn over the radar
+            # Base map (no labels) under the radar; transparent roads/labels layers drawn over it
             base_img = stitch(map_results, (180, 180, 180, 255))
             roads_img = stitch(roads_results, (0, 0, 0, 0))
             labels_img = stitch(labels_results, (0, 0, 0, 0))
 
-            overlay = radar_overlay
-            if RADAR_OPACITY < 1.0:
-                overlay = overlay.copy()
-                overlay.putalpha(overlay.getchannel('A').point(lambda a: int(a * RADAR_OPACITY)))
-
-            composited = Image.alpha_composite(base_img, overlay)
-            composited = Image.alpha_composite(composited, roads_img)
-            composited = Image.alpha_composite(composited, labels_img)
-
-            # Crop the large canvas to OUTPUT_SIZE centered on the exact query pixel
-            qx = int(gx - x0_px)
-            qy = int(gy - y0_px)
-            half_out = OUTPUT_SIZE // 2
-            left = max(0, min(qx - half_out, canvas_size - OUTPUT_SIZE))
-            top  = max(0, min(qy - half_out, canvas_size - OUTPUT_SIZE))
-            composited = composited.crop((left, top, left + OUTPUT_SIZE, top + OUTPUT_SIZE))
-
-            _draw_location_marker(composited, qx - left, qy - top)
-            if radar_src["legend"]:
-                composited = _draw_radar_legend(composited)
+            out_frames = []
+            for overlay, frame_time in radar_frames:
+                if RADAR_OPACITY < 1.0:
+                    overlay.putalpha(overlay.getchannel('A').point(lambda a: int(a * RADAR_OPACITY)))
+                img = Image.alpha_composite(base_img, overlay)
+                img = Image.alpha_composite(img, roads_img)
+                img = Image.alpha_composite(img, labels_img)
+                _draw_location_marker(img, qx - left, qy - top)
+                if radar_src["legend"]:
+                    img = _draw_radar_legend(img)
+                if animate:
+                    img = _draw_frame_time(img, frame_time)
+                out_frames.append(img.convert('RGB'))
 
             buf = io.BytesIO()
-            composited.convert('RGB').save(buf, format='JPEG', quality=85)
+            if animate:
+                _save_gif(buf, out_frames)
+            else:
+                out_frames[-1].save(buf, format='JPEG', quality=85)
             buf.seek(0)
             return buf
 
         try:
-            buf = await loop.run_in_executor(None, build_image)
+            buf = await loop.run_in_executor(None, build)
         except Exception as e:
-            print(f"[radar] build_image error: {e}")
+            print(f"[radar] build error: {e}")
             return "Error generating radar image."
 
-        embed = discord.Embed(
-            title=f"🌧️ Radar — {display_name}",
-            color=discord.Color.blue()
-        )
-        embed.set_image(url="attachment://radar.jpg")
-        embed.set_footer(text=f"Map: Esri, HERE, Garmin, © OpenStreetMap contributors · Radar: {radar_src['name']} · Updated {radar_ts}")
-        return embed, discord.File(buf, filename="radar.jpg")
+        filename = "radar.gif" if animate else "radar.jpg"
+        newest = radar_frames[-1][1]
+        mins = max(0, int(time.time() - newest) // 60)
+        footer = f"Map: Esri, HERE, Garmin, © OpenStreetMap contributors · Radar: {radar_src['name']} · "
+        if animate:
+            loop_mins = (newest - radar_frames[0][1]) // 60
+            footer += f"Loop: past {loop_mins // 60}h {loop_mins % 60:02d}m · Latest {mins} min ago"
+        else:
+            footer += f"Updated {mins} minute{'s' if mins != 1 else ''} ago"
+        embed = discord.Embed(title=f"🌧️ Radar — {display_name}", color=discord.Color.blue())
+        embed.set_image(url=f"attachment://{filename}")
+        embed.set_footer(text=footer)
+        return embed, discord.File(buf, filename=filename)
 
     @app_commands.command(name="polymarket", description="Search Polymarket prediction markets for current odds")
     @app_commands.describe(search="Keyword to search for (e.g. 'fed rate', 'election', 'nba finals')")
