@@ -15,10 +15,11 @@ from PIL import Image, ImageDraw
 
 from core.visualizer import generate_price_chart, generate_index_chart, generate_market_chart, _dv
 from core.utils import ET_ZONE
-from core.views import OptionView, ToggleView
+from core.views import OptionView
 
 
-RADAR_ZOOMS = {"in": 9, "out": 8}  # map zoom for the default (zoomed-in) view and the "− Zoom out" button
+RADAR_ZOOM_LEVELS = (7, 8, 9)  # map zooms for the "Zoom level 1/2/3" buttons, wide → close
+RADAR_DEFAULT_ZOOM = 9
 TILE_SIZE = 256
 OUTPUT_SIZE = 768  # final image size
 # Radar sources in priority order; both speak the RainViewer v2 API.
@@ -755,14 +756,15 @@ class ExtendedSlash(commands.Cog):
             lon = float(geo_data[0]['lon'])
             display_name = geo_data[0].get('display_name', location).split(',')[0].strip()
 
-        result = await self._render_radar(lat, lon, display_name, RADAR_ZOOMS["in"])
+        result = await self._render_radar(lat, lon, display_name, RADAR_DEFAULT_ZOOM)
         if isinstance(result, str):
             await interaction.followup.send(result)
             return
         embed, file = result
-        view = ToggleView(
-            {"in": "− Zoom out", "out": "+ Zoom in"}, "in",
-            lambda key: self._render_radar(lat, lon, display_name, RADAR_ZOOMS[key]),
+        view = OptionView(
+            {str(z): f"Zoom level {i}" for i, z in enumerate(RADAR_ZOOM_LEVELS, start=1)},
+            str(RADAR_DEFAULT_ZOOM),
+            lambda zoom: self._render_radar(lat, lon, display_name, int(zoom)),
         )
         view.message = await interaction.followup.send(embed=embed, file=file, view=view)
 
