@@ -22,6 +22,7 @@ RADAR_ZOOM = 7   # max zoom level RainViewer radar supports
 TILE_SIZE = 256
 SCALE = 2 ** (MAP_ZOOM - RADAR_ZOOM)  # 4: one radar tile = 4×4 base-map tiles
 OUTPUT_SIZE = 768  # final image size
+RADAR_DEFAULT_LAT_LON = (38.8730, -77.0074)  # Nationals Park, Washington DC
 RADAR_OPACITY = 0.6  # 0–1; lower lets more of the base map show through precipitation
 GRID = 5  # fetch 5×5 tiles then crop to center on the exact query point
 
@@ -678,29 +679,31 @@ class ExtendedSlash(commands.Cog):
     async def radar(self, interaction: discord.Interaction, location: str = None):
         await interaction.response.defer()
 
-        if not location:
-            location = os.getenv("RADAR_DEFAULT_LOCATION", "Nationals Park")
-
         session = await self.bot.mlb_client.get_session()
 
-        # 1. Geocode via Nominatim; bias to US for bare zip codes
-        is_us_zip = location.strip().replace('-', '').isdigit() and len(location.strip()) in (5, 9)
-        geo_bias = "countrycodes=us" if is_us_zip else "viewbox=-125,24,-66,50&bounded=0"
-        geo_url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(location)}&format=json&limit=1&{geo_bias}"
-        try:
-            async with session.get(geo_url, headers={"User-Agent": "discord-bot/1.0"}) as resp:
-                geo_data = await resp.json() if resp.status == 200 else []
-        except Exception as e:
-            await interaction.followup.send(f"Error geocoding location: {e}")
-            return
+        if not location:
+            # Fixed coordinates: geocoding "Nationals Park" can return a youth field in Aberdeen, MD
+            lat, lon = RADAR_DEFAULT_LAT_LON
+            display_name = "Nationals Park"
+        else:
+            # 1. Geocode via Nominatim; bias to US for bare zip codes
+            is_us_zip = location.strip().replace('-', '').isdigit() and len(location.strip()) in (5, 9)
+            geo_bias = "countrycodes=us" if is_us_zip else "viewbox=-125,24,-66,50&bounded=0"
+            geo_url = f"https://nominatim.openstreetmap.org/search?q={urllib.parse.quote(location)}&format=json&limit=1&{geo_bias}"
+            try:
+                async with session.get(geo_url, headers={"User-Agent": "discord-bot/1.0"}) as resp:
+                    geo_data = await resp.json() if resp.status == 200 else []
+            except Exception as e:
+                await interaction.followup.send(f"Error geocoding location: {e}")
+                return
 
-        if not geo_data:
-            await interaction.followup.send(f"Could not find location: **{location}**")
-            return
+            if not geo_data:
+                await interaction.followup.send(f"Could not find location: **{location}**")
+                return
 
-        lat = float(geo_data[0]['lat'])
-        lon = float(geo_data[0]['lon'])
-        display_name = geo_data[0].get('display_name', location).split(',')[0].strip()
+            lat = float(geo_data[0]['lat'])
+            lon = float(geo_data[0]['lon'])
+            display_name = geo_data[0].get('display_name', location).split(',')[0].strip()
 
         # 2. Get latest RainViewer radar frame
         try:
