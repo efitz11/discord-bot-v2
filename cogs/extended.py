@@ -22,6 +22,7 @@ RADAR_ZOOM = 7   # max zoom level RainViewer radar supports
 TILE_SIZE = 256
 SCALE = 2 ** (MAP_ZOOM - RADAR_ZOOM)  # 4: one radar tile = 4×4 base-map tiles
 OUTPUT_SIZE = 768  # final image size
+RADAR_OPACITY = 0.6  # 0–1; lower lets more of the base map show through precipitation
 GRID = 5  # fetch 5×5 tiles then crop to center on the exact query point
 
 
@@ -791,6 +792,10 @@ class ExtendedSlash(commands.Cog):
             crop_x_px = ((cx - half) - rx_min * SCALE) * TILE_SIZE
             crop_y_px = ((cy - half) - ry_min * SCALE) * TILE_SIZE
             radar_overlay = radar_scaled.crop((crop_x_px, crop_y_px, crop_x_px + canvas_size, crop_y_px + canvas_size))
+
+            # Make precipitation semi-transparent so map labels/cities stay visible
+            alpha = radar_overlay.getchannel('A').point(lambda a: int(a * RADAR_OPACITY))
+            radar_overlay.putalpha(alpha)
 
             composited = Image.alpha_composite(base_img, radar_overlay)
 
