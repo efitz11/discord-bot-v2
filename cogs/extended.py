@@ -40,6 +40,22 @@ LEGEND_RAIN = ("#01b714", "#088915", "#11651a", "#064307", "#ffee07", "#f8bb08",
 LEGEND_SNOW = ("#8fffff", "#7fefff", "#6fdfff", "#5fcfff", "#4fafff", "#3f9fff",
                "#2f8fff", "#1f7fff", "#0f6fff", "#005fff", "#004fff", "#003fff")
 RADAR_DEFAULT_LAT_LON = (38.8730, -77.0074)  # Nationals Park, Washington DC
+SNOW_DEFAULT_OFFICE = "lwx"   # NWS Baltimore/Washington
+
+
+def snow_map_url(office: str) -> str:
+    """The storm total snow forecast image an NWS forecast office posts during winter events."""
+    return f"https://www.weather.gov/images/{office}/winter/StormTotalSnow.jpg"
+
+
+def short_place_name(display_name: str) -> str:
+    """Nominatim's "Malone, Franklin County, New York, United States" -> "Malone, New York"."""
+    parts = [p.strip() for p in display_name.split(",") if p.strip()]
+    if parts and parts[-1] == "United States":
+        parts = parts[:-1]
+    if parts and parts[-1].replace("-", "").isdigit():   # trailing zip code
+        parts = parts[:-1]
+    return ", ".join([parts[0], parts[-1]]) if len(parts) > 1 else (parts[0] if parts else display_name)
 RADAR_OPACITY = 1.0  # 0–1; roads/labels are drawn on top, so radar can be fully opaque
 # Esri layers: unlabeled base under the radar, transparent roads + place names over it (note {y}/{x} order)
 _ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services"
@@ -791,6 +807,50 @@ class ExtendedSlash(commands.Cog):
             embed.set_footer(text=f"Nearest station: {wttr_location}")
 
         await interaction.followup.send(embed=embed)
+
+    @app_commands.command(name="snow", description="NWS storm total snow forecast map for a location (default: DC)")
+    @app_commands.describe(location="US city, zip code, or address (e.g. Malone NY, 20001); omit for DC")
+    async def snow(self, interaction: discord.Interaction, location: str | None = None):
+        await interaction.response.defer()
+        session = await self.bot.mlb_client.get_session()
+        headers = {"User-Agent": "discord-bot/1.0"}   # weather.gov rejects requests with no User-Agent
+
+        office, place = SNOW_DEFAULT_OFFICE, ""
+        if location:
+            geo_url = ("https://nominatim.openstreetmap.org/search?"
+                       + urllib.parse.urlencode({"q": location, "format": "json", "limit": 1, "countrycodes": "us"}))
+            try:
+                async with session.get(geo_url, headers=headers) as resp:
+                    geo = await resp.json() if resp.status == 200 else []
+                if not geo:
+                    await interaction.followup.send(f"Could not find a US location: **{location}**")
+                    return
+                place = f" for {short_place_name(geo[0].get('display_name', location))}"
+                points = f"https://api.weather.gov/points/{float(geo[0]['lat']):.4f},{float(geo[0]['lon']):.4f}"
+                async with session.get(points, headers=headers) as resp:
+                    data = await resp.json() if resp.status == 200 else {}
+                office = (data.get("properties") or {}).get("gridId", "").lower()
+            except Exception as e:
+                await interaction.followup.send(f"Error looking up location: {e}")
+                return
+            if not office:
+                await interaction.followup.send(f"NWS doesn't cover **{location}**.")
+                return
+
+        try:
+            async with session.get(snow_map_url(office), headers=headers) as resp:
+                image = await resp.read() if resp.status == 200 else None
+        except Exception as e:
+            await interaction.followup.send(f"Error fetching the snow map: {e}")
+            return
+        if not image:
+            await interaction.followup.send(
+                f"NWS {office.upper()} doesn't have a snow map posted right now "
+                f"(<https://www.weather.gov/{office}/winter>).")
+            return
+        await interaction.followup.send(
+            f"❄️ NWS {office.upper()} storm total snow{place} · <https://www.weather.gov/{office}/winter>",
+            file=discord.File(io.BytesIO(image), "snow.jpg"))
 
     @app_commands.command(name="radar", description="Show a weather radar map for a location (default: Nationals Park)")
     @app_commands.describe(location="City, zip code, or address (e.g. Washington DC, 20001); omit for default")
