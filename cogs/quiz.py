@@ -2,6 +2,7 @@
 import asyncio
 import json
 import os
+import random
 import time
 
 import discord
@@ -393,7 +394,11 @@ class QuizCog(commands.Cog):
         try:
             session = await self.bot.mlb_client.get_session()
             pool = await self._player_pool(session, team_id)
-            season = player_quiz.pick(pool, set(self._load_recent(PLAYER_RECENT_FILE)))
+            recent = set(self._load_recent(PLAYER_RECENT_FILE))
+            deep = random.random() < player_quiz.DEEP_CUT_CHANCE
+            season = player_quiz.pick(pool, recent, deep=deep)
+            if season is None and deep:
+                deep, season = False, player_quiz.pick(pool, recent)
         except Exception as e:
             print(f"[quiz] player quiz generation failed: {e}")
             season = None
@@ -408,6 +413,8 @@ class QuizCog(commands.Cog):
         title = f"Guess the {kind}"
         if team_id:
             title += f" — {getattr(self.bot, 'favorite_team_full', None) or self.bot.favorite_team}"
+        if deep:
+            title += " (deep cut 🔎)"
         q = Quiz(title=title, slots=[player_quiz.make_slot(season, team_hint=not team_id)],
                  starter_id=interaction.user.id,
                  intro=player_quiz.stat_line(season["group"], season["stat"]))
