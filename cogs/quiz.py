@@ -8,7 +8,7 @@ import discord
 from discord import app_commands
 from discord.ext import commands
 
-from core import chains
+from core import chains, player_quiz
 from core.quiz import EMBED_LIMIT, ParseError, Quiz, parse_list
 from core.utils import et_now
 
@@ -17,6 +17,8 @@ QUIZ_STATE_FILE = os.path.join(_STATE_DIR, "quiz_state.json")
 CHAINS_RECENT_FILE = os.path.join(_STATE_DIR, "quiz_chains_recent.json")
 CHAINS_RECENT_LIMIT = 100   # don't reuse a player until this many others have been used
 CHAINS_POOL_TTL = 24 * 3600  # seconds to cache the player pool
+PLAYER_RECENT_FILE = os.path.join(_STATE_DIR, "quiz_player_recent.json")
+PLAYER_RECENT_LIMIT = 100
 MAX_GUESS_LEN = 100         # longer messages are chat, not guesses
 BOARD_EDIT_DELAY = 1.0      # seconds; batches rapid guesses into one edit
 EMBED_COLOR = 0xAB0003
@@ -63,7 +65,21 @@ class QuizCog(commands.Cog):
         self.quizzes: dict[int, Quiz] = {}          # channel id -> quiz
         self._pending_edits: dict[int, asyncio.Task] = {}
         self._chain_pools: dict[str, tuple[float, dict[int, str]]] = {}   # mode -> (fetched at, pool)
+        self._player_pools: dict[str, tuple[float, dict[int, dict]]] = {}
+        self._name_team_option()
         self._load_state()
+
+    def _name_team_option(self):
+        """Show /quiz player's favorite-team option as the team itself ("nationals: True").
+        The team config loads before cogs, so the name is known when commands are synced."""
+        name = getattr(self.bot, "favorite_team_name", None)
+        if not isinstance(name, str) or not name:
+            return
+        slug = "_".join(name.lower().split())[:32]
+        param = self.quiz_player._params["favorite_team"]
+        param._rename = app_commands.locale_str(slug)
+        full = getattr(self.bot, "favorite_team_full", None) or name.title()
+        param.description = f"Only use {full} seasons (default: any team)"
 
     # ── persistence ─────────────────────────────────────
 
@@ -93,7 +109,10 @@ class QuizCog(commands.Cog):
             status = f"Name the slot with your guess, e.g. \"{q.slots[0].label.split()[0]}{' Year' if q.slots[0].note else ''} Name\""
         else:
             status = "Type your guesses in the channel"
-        embed = discord.Embed(title=q.title, description=q.render(reveal=reveal), color=EMBED_COLOR)
+        body = q.render(reveal=reveal)
+        if q.intro:
+            body = f"{q.intro}\n{body}"
+        embed = discord.Embed(title=q.title, description=body, color=EMBED_COLOR)
         used = sum(q.hints.values())
         hints = f" · 💡 {used} hint{'s' if used != 1 else ''}" if used else ""
         embed.set_footer(text=f"{q.progress()} found{hints} · {status}")
@@ -219,12 +238,13 @@ class QuizCog(commands.Cog):
             return
         old_id = q.board_message_id
         await interaction.response.send_message(embed=self._embed(q))
-        q.board_message_id = (await interaction.original_response()).id
+        new = await interaction.original_response()
+        q.board_message_id = new.id
         self._save_state()
         if old_id:
             try:
                 await interaction.channel.get_partial_message(old_id).edit(
-                    content="⬇️ Board moved down", embed=None)
+                    content=f"⬇️ [Board moved down]({new.jump_url})", embed=None)
             except discord.HTTPException:
                 pass
 
@@ -264,22 +284,30 @@ class QuizCog(commands.Cog):
 
     # ── career chains ───────────────────────────────────
 
-    def _recent_chain_players(self) -> list[int]:
+    @staticmethod
+    def _load_recent(path: str) -> list[int]:
         try:
-            with open(CHAINS_RECENT_FILE) as f:
+            with open(path) as f:
                 return [int(x) for x in json.load(f)]
         except (FileNotFoundError, json.JSONDecodeError, TypeError, ValueError):
             return []
 
-    def _remember_chain_players(self, ids: list[int]):
-        recent = [i for i in self._recent_chain_players() if i not in ids] + ids
-        tmp = CHAINS_RECENT_FILE + ".tmp"
+    @classmethod
+    def _save_recent(cls, path: str, ids: list[int], limit: int):
+        recent = [i for i in cls._load_recent(path) if i not in ids] + ids
+        tmp = path + ".tmp"
         try:
             with open(tmp, "w") as f:
-                json.dump(recent[-CHAINS_RECENT_LIMIT:], f)
-            os.replace(tmp, CHAINS_RECENT_FILE)
+                json.dump(recent[-limit:], f)
+            os.replace(tmp, path)
         except Exception as e:
-            print(f"[quiz] failed to save recent chain players: {e}")
+            print(f"[quiz] failed to save recent players to {path}: {e}")
+
+    def _recent_chain_players(self) -> list[int]:
+        return self._load_recent(CHAINS_RECENT_FILE)
+
+    def _remember_chain_players(self, ids: list[int]):
+        self._save_recent(CHAINS_RECENT_FILE, ids, CHAINS_RECENT_LIMIT)
 
     async def _chain_pool(self, session, mode: str, team_id: int | None) -> dict[int, str]:
         cached = self._chain_pools.get(mode)
@@ -336,6 +364,58 @@ class QuizCog(commands.Cog):
         self._save_state()
         self._remember_chain_players([p["id"] for p in players])
 
+    # ── guess the player ────────────────────────────────
+
+    async def _player_pool(self, session, team_id: int | None) -> dict[int, dict]:
+        mode = f"team{team_id}" if team_id else "any"
+        cached = self._player_pools.get(mode)
+        if cached and time.time() - cached[0] < CHAINS_POOL_TTL:
+            return cached[1]
+        now = et_now()
+        pool = await player_quiz.fetch_pool(
+            session, player_quiz.last_complete_season(now.year, now.month), team_id)
+        if pool:
+            self._player_pools[mode] = (time.time(), pool)
+        return pool
+
+    @quiz.command(name="player", description="Guess the player from one season's stat line")
+    @app_commands.describe(favorite_team="Only use seasons with the favorite team (default: any team)")
+    async def quiz_player(self, interaction: discord.Interaction, favorite_team: bool = False):
+        cid = interaction.channel_id
+        if cid in self.quizzes:
+            await interaction.response.send_message(
+                "There's already a quiz running here — `/quiz end` it first.", ephemeral=True)
+            return
+        team_id = getattr(self.bot, "favorite_team_id", None) if favorite_team else None
+        if favorite_team and not team_id:
+            await interaction.response.send_message("No FAVORITE_TEAM configured.", ephemeral=True)
+            return
+
+        await interaction.response.defer(thinking=True)
+        try:
+            session = await self.bot.mlb_client.get_session()
+            pool = await self._player_pool(session, team_id)
+            season = player_quiz.pick(pool, set(self._load_recent(PLAYER_RECENT_FILE)))
+        except Exception as e:
+            print(f"[quiz] player quiz generation failed: {e}")
+            season = None
+        if not season:
+            await interaction.followup.send("Couldn't find a player right now — try again.")
+            return
+        if cid in self.quizzes:
+            await interaction.followup.send("Someone else just started a quiz here.")
+            return
+
+        kind = "hitter" if season["group"] == "hitting" else "pitcher"
+        q = Quiz(title=f"Guess the {kind}", slots=[player_quiz.make_slot(season)],
+                 starter_id=interaction.user.id,
+                 intro=player_quiz.stat_line(season["group"], season["stat"]))
+        msg = await interaction.followup.send(embed=self._embed(q), wait=True)
+        q.board_message_id = msg.id
+        self.quizzes[cid] = q
+        self._save_state()
+        self._save_recent(PLAYER_RECENT_FILE, [season["id"]], PLAYER_RECENT_LIMIT)
+
     # ── guessing ────────────────────────────────────────
 
     def _results_text(self, q: Quiz, gave_up: bool) -> str:
@@ -361,15 +441,16 @@ class QuizCog(commands.Cog):
         final = self._embed(q, reveal=True)
         if interaction:
             await interaction.response.send_message(embed=final)
+            final_msg = await interaction.original_response()
         else:
-            await channel.send(embed=final)
+            final_msg = await channel.send(embed=final)
         await channel.send(self._results_text(q, gave_up=gave_up),
                            allowed_mentions=discord.AllowedMentions.none())
 
         if q.board_message_id:
             try:
                 await channel.get_partial_message(q.board_message_id).edit(
-                    content="⬇️ Final board below", embed=None)
+                    content=f"⬇️ [Final board below]({final_msg.jump_url})", embed=None)
             except discord.HTTPException:
                 pass
 

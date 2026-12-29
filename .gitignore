@@ -33,4 +33,6 @@ summary_state.json
 walkoff_state.json
 lineup_state.json
 quiz_state.json
+quiz_chains_recent.json
+quiz_player_recent.json
 CLAUDE.md
