@@ -407,7 +407,10 @@ class QuizCog(commands.Cog):
             return
 
         kind = "hitter" if season["group"] == "hitting" else "pitcher"
-        q = Quiz(title=f"Guess the {kind}", slots=[player_quiz.make_slot(season)],
+        title = f"Guess the {kind}"
+        if team_id:
+            title += f" — {getattr(self.bot, 'favorite_team_full', None) or self.bot.favorite_team}"
+        q = Quiz(title=title, slots=[player_quiz.make_slot(season, team_hint=not team_id)],
                  starter_id=interaction.user.id,
                  intro=player_quiz.stat_line(season["group"], season["stat"]))
         msg = await interaction.followup.send(embed=self._embed(q), wait=True)

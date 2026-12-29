@@ -89,6 +89,7 @@ def test_multiple_hints_round_trip():
 def cog():
     bot = MagicMock()
     bot.favorite_team, bot.favorite_team_id = "WSH", 120
+    bot.favorite_team_name, bot.favorite_team_full = "nationals", "Washington Nationals"
     bot.mlb_client.get_session = AsyncMock()
     return cq.QuizCog(bot)
 
@@ -106,11 +107,18 @@ async def test_quiz_player_command(cog, monkeypatch):
     await cog.quiz_player.callback(cog, inter, favorite_team=True)
 
     q = cog.quizzes[5]
-    assert q.title == "Guess the hitter" and q.board_message_id == 99 and "35" in q.intro
+    assert q.title == "Guess the hitter — Washington Nationals"
+    assert q.board_message_id == 99 and "35" in q.intro
+    assert "WSH" not in q.slots[0].hint_levels()               # team hint would give nothing away
     assert fetch.await_args.args[2] == 120
     assert "35" in inter.followup.send.await_args.kwargs["embed"].description
     assert cog._load_recent(cq.PLAYER_RECENT_FILE) == [1]
     assert q.guess("Soto", 1) == [0]
+
+    del cog.quizzes[5]
+    await cog.quiz_player.callback(cog, inter, favorite_team=False)
+    assert cog.quizzes[5].title == "Guess the hitter"
+    assert "WSH" in cog.quizzes[5].slots[0].hint_levels()
 
 
 def test_team_option_named_after_favorite_team():
