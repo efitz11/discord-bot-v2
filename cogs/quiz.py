@@ -79,7 +79,7 @@ class QuizCog(commands.Cog):
         param = self.quiz_player._params["favorite_team"]
         param._rename = app_commands.locale_str(slug)
         full = getattr(self.bot, "favorite_team_full", None) or name.title()
-        param.description = f"Only use {full} seasons (default: any team)"
+        param.description = f"Only use {full} seasons (default: on — set False for any team)"
 
     # ── persistence ─────────────────────────────────────
 
@@ -379,17 +379,15 @@ class QuizCog(commands.Cog):
         return pool
 
     @quiz.command(name="player", description="Guess the player from one season's stat line")
-    @app_commands.describe(favorite_team="Only use seasons with the favorite team (default: any team)")
-    async def quiz_player(self, interaction: discord.Interaction, favorite_team: bool = False):
+    @app_commands.describe(favorite_team="Only use seasons with the favorite team (default: on — set False for any team)")
+    async def quiz_player(self, interaction: discord.Interaction, favorite_team: bool = True):
         cid = interaction.channel_id
         if cid in self.quizzes:
             await interaction.response.send_message(
                 "There's already a quiz running here — `/quiz end` it first.", ephemeral=True)
             return
+        # No favorite team configured: the (default-on) option just means any team.
         team_id = getattr(self.bot, "favorite_team_id", None) if favorite_team else None
-        if favorite_team and not team_id:
-            await interaction.response.send_message("No FAVORITE_TEAM configured.", ephemeral=True)
-            return
 
         await interaction.response.defer(thinking=True)
         try:

@@ -120,9 +120,15 @@ async def test_quiz_player_command(cog, monkeypatch):
     assert cog.quizzes[5].title == "Guess the hitter"
     assert "WSH" in cog.quizzes[5].slots[0].hint_levels()
 
+    del cog.quizzes[5]
+    cog.bot.favorite_team_id = None                            # nothing configured: default-on means any team
+    await cog.quiz_player.callback(cog, inter)
+    assert cog.quizzes[5].title == "Guess the hitter" and fetch.await_args.args[2] is None
+
 
 def test_team_option_named_after_favorite_team():
     bot = MagicMock()
     bot.favorite_team_name, bot.favorite_team_full = "red sox", "Boston Red Sox"
     opt = cq.QuizCog(bot).quiz_player.to_dict(MagicMock())["options"][0]
     assert opt["name"] == "red_sox" and "Boston Red Sox" in opt["description"]
+    assert cq.QuizCog.quiz_player._params["favorite_team"].default is True
