@@ -140,6 +140,7 @@ async def test_completing_quiz_reposts_board_then_results(cog):
     await cog.on_message(_msg("soto"))
     last = _msg("Turner")
     last.channel.get_partial_message.return_value.edit = AsyncMock()
+    last.channel.send.return_value.jump_url = "https://discord.com/channels/1/5/88"
     await cog.on_message(last)
 
     sends = last.channel.send.await_args_list
@@ -148,7 +149,7 @@ async def test_completing_quiz_reposts_board_then_results(cog):
     assert "complete" in sends[1].args[0]                               # then medals
     last.channel.get_partial_message.assert_called_with(77)
     last.channel.get_partial_message.return_value.edit.assert_awaited_with(
-        content="⬇️ Final board below", embed=None)
+        content="⬇️ [Final board below](https://discord.com/channels/1/5/88)", embed=None)
     assert 5 not in cog.quizzes
     assert cq.QuizCog(MagicMock()).quizzes == {}
 
@@ -163,11 +164,14 @@ async def test_quiz_end_reveals_missed_answers(cog):
     inter.channel.send = AsyncMock()
     inter.channel.get_partial_message.return_value.edit = AsyncMock()
     inter.response.send_message = AsyncMock()
+    inter.original_response = AsyncMock(return_value=MagicMock(jump_url="https://discord.com/channels/1/5/90"))
     await cog.quiz_end.callback(cog, inter)
 
     board = inter.response.send_message.await_args.kwargs["embed"]
     assert "❌ *Trea Turner*" in board.description
     assert "ended" in inter.channel.send.await_args.args[0]
+    inter.channel.get_partial_message.return_value.edit.assert_awaited_with(
+        content="⬇️ [Final board below](https://discord.com/channels/1/5/90)", embed=None)
     assert 5 not in cog.quizzes
 
 

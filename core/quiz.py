@@ -62,6 +62,7 @@ class Slot:
     answer: str         # display name, e.g. "Ryan Zimmerman"
     aliases: list[str] = field(default_factory=list)
     hint: str = ""      # optional custom hint, e.g. "MIL"
+    extra_hints: list[str] = field(default_factory=list)   # further hints, revealed after `hint`
 
     @property
     def exact(self) -> bool:
@@ -85,11 +86,12 @@ class Slot:
         return [p.strip() for p in self.name.split(" / ") if normalize(p)] or [self.name]
 
     def hint_levels(self) -> list[str]:
-        """Hints revealed in order: the custom hint (if any), then initials."""
+        """Hints revealed in order: the custom hints (if any), then initials."""
         def initials(name: str) -> str:
             words = [w for w in name.split() if normalize(w) not in _SUFFIXES and normalize(w)]
             return " ".join(normalize(w)[0].upper() + "." for w in words)
-        return ([self.hint] if self.hint else []) + [" / ".join(initials(p) for p in self.parts())]
+        custom = [h for h in [self.hint, *self.extra_hints] if h]
+        return custom + [" / ".join(initials(p) for p in self.parts())]
 
     @property
     def tag(self) -> str:
@@ -122,9 +124,9 @@ class Slot:
 
 
     def to_line(self) -> str:
-        """Back to the paste format: `label: Answer | alias ? hint`."""
+        """Back to the paste format: `label: Answer | alias ? hint ? hint`."""
         line = f"{self.label}: " + " | ".join([self.answer] + self.aliases)
-        return line + (f" ? {self.hint}" if self.hint else "")
+        return line + "".join(f" ? {h}" for h in [self.hint, *self.extra_hints] if h)
 
 
 class ParseError(ValueError):
@@ -132,7 +134,8 @@ class ParseError(ValueError):
 
 
 def parse_list(text: str) -> list[Slot]:
-    """Parse one answer per line: `label: Answer | alias ? hint`. Label, aliases and hint are optional."""
+    """Parse one answer per line: `label: Answer | alias ? hint ? hint`. Label, aliases and hints
+    are optional; several hints are revealed in order."""
     slots: list[Slot] = []
     lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
     for i, line in enumerate(lines, 1):
@@ -142,12 +145,13 @@ def parse_list(text: str) -> list[Slot]:
             label, rest = line.split("\t", 1)
         else:
             label, rest = str(i), line
-        rest, _, hint = rest.partition("?")
+        rest, *hints = rest.split("?")
+        hints = [h.strip() for h in hints if h.strip()]
         names = [n.strip() for n in rest.split("|") if n.strip()]
         if not names or not normalize(names[0]):
             raise ParseError(f"Line {i} has no answer: `{line}`")
         slots.append(Slot(label=label.strip() or str(i), answer=names[0], aliases=names[1:],
-                          hint=hint.strip()))
+                          hint=hints[0] if hints else "", extra_hints=hints[1:]))
     if not slots:
         raise ParseError("The list is empty.")
     return slots
@@ -162,6 +166,7 @@ class Quiz:
     board_message_id: int | None = None
     hints: dict[int, int] = field(default_factory=dict)   # slot index -> hint levels revealed
     targeted: bool = False  # guesses must name the slot too ("2015 Harper")
+    intro: str = ""         # shown above the board, e.g. a stat line to identify
 
     # ── matching ─────────────────────────────────────────
 
@@ -360,7 +365,7 @@ class Quiz:
         width = max(len(s.label) for s in self.slots)
         wide = width > WIDE_LABEL
         fake_mention = len("<@123456789012345678901>")
-        total = 0
+        total = len(self.intro) + 1 if self.intro else 0
         for s in self.slots:
             label = f"`{s.label}`\n↳" if wide else f"`{s.label.rjust(width)}`"
             total += max(len(f"{label} **{s.answer}** — ") + fake_mention,
@@ -382,11 +387,12 @@ class Quiz:
             "title": self.title,
             "starter_id": self.starter_id,
             "board_message_id": self.board_message_id,
-            "slots": [{"label": s.label, "answer": s.answer, "aliases": s.aliases, "hint": s.hint}
-                      for s in self.slots],
+            "slots": [{"label": s.label, "answer": s.answer, "aliases": s.aliases, "hint": s.hint,
+                       "extra_hints": s.extra_hints} for s in self.slots],
             "hints": {str(k): v for k, v in self.hints.items()},
             "filled": {str(k): v for k, v in self.filled.items()},
             "targeted": self.targeted,
+            "intro": self.intro,
         }
 
     @classmethod
@@ -399,4 +405,5 @@ class Quiz:
             filled={int(k): v for k, v in d.get("filled", {}).items()},
             hints={int(k): v for k, v in d.get("hints", {}).items()},
             targeted=d.get("targeted", False),
+            intro=d.get("intro", ""),
         )
