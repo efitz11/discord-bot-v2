@@ -56,12 +56,13 @@ def stat_line(group: str, stat: dict) -> str:
     return "```\n" + "\n\n".join(_table(r) for r in rows) + "\n```"
 
 
-def make_slot(season: dict) -> Slot:
-    """Hints, in order: year and league, position and age, team, then initials (automatic)."""
+def make_slot(season: dict, team_hint: bool = True) -> Slot:
+    """Hints, in order: year and league, position and age, team (unless the quiz is already
+    limited to one team), then initials (automatic)."""
     team = season["team"] or f"{season['num_teams']} teams"
     return Slot(label="Player", answer=f"{season['name']} ({season['season']} {team})",
                 hint=f"{season['season']} · {season['league']}",
-                extra_hints=[f"{season['pos']} · age {season['age']}", team])
+                extra_hints=[f"{season['pos']} · age {season['age']}"] + ([team] if team_hint else []))
 
 
 def pick(pool: dict[int, dict], recent: set[int], rng: random.Random | None = None) -> dict | None:
