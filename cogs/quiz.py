@@ -58,6 +58,20 @@ class QuizEditModal(discord.ui.Modal, title="Edit list quiz"):
         await self.cog.apply_edit(interaction, str(self.quiz_title), str(self.answers))
 
 
+class BoardView(discord.ui.View):
+    """Button on the live board that reposts it at the bottom of the channel (same as /quiz board).
+    Persistent (fixed custom_id, no timeout) so it keeps working across bot restarts."""
+
+    def __init__(self, cog: "QuizCog"):
+        super().__init__(timeout=None)
+        self.cog = cog
+
+    @discord.ui.button(label="Move board down", emoji="⬇️", style=discord.ButtonStyle.secondary,
+                       custom_id="quiz:board")
+    async def move_down(self, interaction: discord.Interaction, button: discord.ui.Button):
+        await self.cog.repost_board(interaction, via_button=True)
+
+
 class QuizCog(commands.Cog):
     quiz = app_commands.Group(name="quiz", description="Sporcle-style list guessing games")
 
@@ -69,6 +83,9 @@ class QuizCog(commands.Cog):
         self._player_pools: dict[str, tuple[float, dict[int, dict]]] = {}
         self._name_team_option()
         self._load_state()
+
+    async def cog_load(self):
+        self.bot.add_view(BoardView(self))
 
     def _name_team_option(self):
         """Show /quiz player's favorite-team option as the team itself ("nationals: True").
@@ -173,7 +190,7 @@ class QuizCog(commands.Cog):
                 "or shorter labels.", ephemeral=True)
             return
 
-        await interaction.response.send_message(embed=self._embed(q))
+        await interaction.response.send_message(embed=self._embed(q), view=BoardView(self))
         msg = await interaction.original_response()
         q.board_message_id = msg.id
         self.quizzes[cid] = q
@@ -233,19 +250,27 @@ class QuizCog(commands.Cog):
 
     @quiz.command(name="board", description="Repost the quiz board at the bottom of the channel")
     async def quiz_board(self, interaction: discord.Interaction):
+        await self.repost_board(interaction)
+
+    async def repost_board(self, interaction: discord.Interaction, via_button: bool = False):
         q = self.quizzes.get(interaction.channel_id)
         if not q:
             await interaction.response.send_message("No quiz running in this channel.", ephemeral=True)
             return
         old_id = q.board_message_id
-        await interaction.response.send_message(embed=self._embed(q))
-        new = await interaction.original_response()
+        if via_button:
+            # A plain channel message, not an interaction reply, so it doesn't quote the old board.
+            await interaction.response.defer()
+            new = await interaction.channel.send(embed=self._embed(q), view=BoardView(self))
+        else:
+            await interaction.response.send_message(embed=self._embed(q), view=BoardView(self))
+            new = await interaction.original_response()
         q.board_message_id = new.id
         self._save_state()
         if old_id:
             try:
                 await interaction.channel.get_partial_message(old_id).edit(
-                    content=f"⬇️ [Board moved down]({new.jump_url})", embed=None)
+                    content=f"⬇️ [Board moved down]({new.jump_url})", embed=None, view=None)
             except discord.HTTPException:
                 pass
 
@@ -359,7 +384,7 @@ class QuizCog(commands.Cog):
         title = "Career chains" + ("" if any_team else f" — {team_name}")
         q = Quiz(title=title, slots=chains.make_slots(players, favorite), starter_id=interaction.user.id,
                  targeted=True)
-        msg = await interaction.followup.send(embed=self._embed(q), wait=True)
+        msg = await interaction.followup.send(embed=self._embed(q), view=BoardView(self), wait=True)
         q.board_message_id = msg.id
         self.quizzes[cid] = q
         self._save_state()
@@ -418,7 +443,7 @@ class QuizCog(commands.Cog):
         q = Quiz(title=title, slots=[player_quiz.make_slot(season, team_hint=not team_id)],
                  starter_id=interaction.user.id,
                  intro=player_quiz.stat_line(season["group"], season["stat"]))
-        msg = await interaction.followup.send(embed=self._embed(q), wait=True)
+        msg = await interaction.followup.send(embed=self._embed(q), view=BoardView(self), wait=True)
         q.board_message_id = msg.id
         self.quizzes[cid] = q
         self._save_state()
@@ -458,7 +483,7 @@ class QuizCog(commands.Cog):
         if q.board_message_id:
             try:
                 await channel.get_partial_message(q.board_message_id).edit(
-                    content=f"⬇️ [Final board below]({final_msg.jump_url})", embed=None)
+                    content=f"⬇️ [Final board below]({final_msg.jump_url})", embed=None, view=None)
             except discord.HTTPException:
                 pass
 

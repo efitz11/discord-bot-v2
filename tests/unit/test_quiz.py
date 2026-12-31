@@ -149,7 +149,7 @@ async def test_completing_quiz_reposts_board_then_results(cog):
     assert "complete" in sends[1].args[0]                               # then medals
     last.channel.get_partial_message.assert_called_with(77)
     last.channel.get_partial_message.return_value.edit.assert_awaited_with(
-        content="⬇️ [Final board below](https://discord.com/channels/1/5/88)", embed=None)
+        content="⬇️ [Final board below](https://discord.com/channels/1/5/88)", embed=None, view=None)
     assert 5 not in cog.quizzes
     assert cq.QuizCog(MagicMock()).quizzes == {}
 
@@ -171,7 +171,7 @@ async def test_quiz_end_reveals_missed_answers(cog):
     assert "❌ *Trea Turner*" in board.description
     assert "ended" in inter.channel.send.await_args.args[0]
     inter.channel.get_partial_message.return_value.edit.assert_awaited_with(
-        content="⬇️ [Final board below](https://discord.com/channels/1/5/90)", embed=None)
+        content="⬇️ [Final board below](https://discord.com/channels/1/5/90)", embed=None, view=None)
     assert 5 not in cog.quizzes
 
 
@@ -420,3 +420,43 @@ def test_quoted_answer_matches_whole_title_only():
     assert q.guess("in the still of the night", 1) == [2]
     assert q.slots[0].hint_levels() == ["I. W. A. L. Y."]
     assert '**"I Will Always Love You"**' in q.render()
+
+
+def _board_interaction(channel_id=5):
+    inter = MagicMock()
+    inter.channel_id = channel_id
+    inter.channel.send = AsyncMock(return_value=MagicMock(id=99, jump_url="https://discord.com/channels/1/5/99"))
+    inter.channel.get_partial_message.return_value.edit = AsyncMock()
+    inter.response.send_message = AsyncMock()
+    inter.response.defer = AsyncMock()
+    return inter
+
+
+async def test_board_button_reposts_board_with_button(cog):
+    import cogs.quiz as cq
+    inter = _board_interaction()
+    await cog.repost_board(inter, via_button=True)
+
+    inter.response.defer.assert_awaited_once()
+    sent = inter.channel.send.await_args.kwargs
+    assert isinstance(sent["view"], cq.BoardView)
+    assert sent["embed"].title == cog.quizzes[5].title
+    assert cog.quizzes[5].board_message_id == 99
+    inter.channel.get_partial_message.assert_called_with(77)
+    inter.channel.get_partial_message.return_value.edit.assert_awaited_with(
+        content="⬇️ [Board moved down](https://discord.com/channels/1/5/99)", embed=None, view=None)
+
+
+async def test_board_button_without_quiz_is_ephemeral(cog):
+    inter = _board_interaction(channel_id=6)
+    await cog.repost_board(inter, via_button=True)
+    assert inter.response.send_message.await_args.kwargs["ephemeral"] is True
+    inter.channel.send.assert_not_awaited()
+
+
+async def test_board_view_is_persistent(cog):
+    import cogs.quiz as cq
+    view = cq.BoardView(cog)
+    assert view.timeout is None and view.is_persistent()
+    await cog.cog_load()
+    cog.bot.add_view.assert_called_once()
