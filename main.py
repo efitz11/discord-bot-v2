@@ -72,9 +72,9 @@ class ModernNatsBot(commands.Bot):
         # Load the /quiz Sporcle-style list guessing game
         await self.load_extension('cogs.quiz')
 
-        if os.getenv("THREADS_EMBEDS", "").lower() in ("1", "true", "yes"):
-            await self.load_extension('cogs.threads')
-            print("Threads embeds enabled.")
+        if any(os.getenv(name, "").lower() in ("1", "true", "yes")
+               for name in ("THREADS_EMBEDS", "INSTAGRAM_EMBEDS")):
+            await self.load_extension('cogs.link_embeds')
 
         # Load optional extended commands (weather, etc.) if enabled
         if os.getenv("EXTENDED_COMMANDS", "").lower() in ("1", "true", "yes"):

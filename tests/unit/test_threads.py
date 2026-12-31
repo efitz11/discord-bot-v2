@@ -1,5 +1,5 @@
 from core import threads
-from cogs.threads import build_embeds
+from cogs.link_embeds import THREADS, build_embeds
 
 CDN = "https://scontent.cdninstagram.com"
 URL = "https://www.threads.com/@bob/post/ABC123"
@@ -59,7 +59,7 @@ def test_unavailable_post():
 
 def test_build_embeds_gallery_and_footer():
     html = _post("alice", "Question?") + _post("bob", "*hi*", _images(6), full=True)
-    embeds = build_embeds(threads.parse_embed(html, URL))
+    embeds = build_embeds(THREADS, threads.parse_embed(html, URL))
     assert len(embeds) == 4
     assert {e.url for e in embeds} == {URL}
     assert embeds[0].description == "> **Replying to @alice**\n> Question?\n\n\\*hi\\*"
