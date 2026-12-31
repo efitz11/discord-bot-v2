@@ -145,6 +145,12 @@ Disabled by default. Enable by setting `EXTENDED_COMMANDS=true` in `.env` (no AP
 | `/stock` | Stock quote and chart for a ticker, or the Dow/S&P 500/Nasdaq if omitted (1H to 5Y ranges) |
 | `/polymarket` | Search Polymarket prediction markets for current odds |
 
+## Threads Embeds
+
+Disabled by default. Enable by setting `THREADS_EMBEDS=true` in `.env` (no login or API key). It applies to every server the bot is in.
+
+A `threads.com` / `threads.net` post link gets a reply with the author, text, images, video and counts, and Discord's own preview is hidden (needs the **Manage Messages** permission). Wrap a link in `<...>` or `||...||` to skip it. It reads Meta's public embed page, so a redesign on their end can break it.
+
 ## Alert Preview Commands
 
 Text commands (prefix `!`) that post a mock or real-data preview of a background alert to the current channel, for checking formatting.
