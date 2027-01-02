@@ -64,3 +64,21 @@ def test_build_embeds_gallery_and_footer():
     assert {e.url for e in embeds} == {URL}
     assert embeds[0].description == "> **Replying to @alice**\n> Question?\n\n\\*hi\\*"
     assert embeds[0].footer.text == "Threads · ❤️ 35 · 💬 0 · 🔁 6 · +2 more images · Dec 31, 2026"
+
+
+def _page(url, text="Horrifying.\nTruly"):
+    return (f'<meta property="og:url" content="{url}" /><meta property="og:description" content="{text}" />'
+            f'<meta property="og:image" content="{CDN}/p.jpg?a=1&amp;b=2" />')
+
+
+def test_fallback_reads_link_preview_tags():
+    linked = threads.parse_page(_page("https://www.threads.com/&#064;bob/post/ABC123"), URL)
+    assert linked.post.username == "bob"
+    assert linked.post.text == "Horrifying.\nTruly"
+    assert linked.post.images == [f"{CDN}/p.jpg?a=1&b=2"]
+    assert build_embeds(THREADS, linked)[0].footer.text == "Threads"
+
+
+def test_fallback_ignores_other_pages():
+    assert threads.parse_page(_page("https://www.threads.com/&#064;bob"), URL) is None
+    assert threads.parse_page(_page("https://www.threads.com/login"), URL) is None
