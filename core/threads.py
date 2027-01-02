@@ -5,6 +5,7 @@ page markup rather than an API, so a redesign on Meta's end can break parsing.
 """
 
 import re
+from html.parser import HTMLParser
 from typing import List, Optional
 from urllib.parse import urlsplit
 
@@ -99,6 +100,39 @@ def parse_embed(html: str, url: str) -> Optional[LinkedPost]:
     return LinkedPost(url=url, post=post, parent=parent)
 
 
+class _MetaParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.meta: dict = {}
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "meta" and attrs.get("property"):
+            self.meta.setdefault(attrs["property"], attrs.get("content") or "")
+
+
+def parse_page(html: str, url: str) -> Optional[LinkedPost]:
+    """A simpler post from the regular page's link-preview tags.
+
+    For posts Meta won't embed: no avatar, counts, date or parent, and one image.
+    """
+    parser = _MetaParser()
+    parser.feed(html)
+    parser.close()
+    meta = parser.meta
+    # Anything but this exact post (login wall, profile, error page) is ignored
+    if canonical_url(meta.get("og:url", "")) != url:
+        return None
+    post = Post(username=url.split("/@")[1].split("/")[0],
+                text=meta.get("og:description", "").strip())
+    image = meta.get("og:image", "")
+    if social.is_media_url(image):
+        post.images.append(image)
+    if not (post.text or post.images):
+        return None
+    return LinkedPost(url=url, post=post)
+
+
 async def fetch_post(session: aiohttp.ClientSession, link: str) -> Optional[LinkedPost]:
     url = canonical_url(link)
     if not url:
@@ -107,4 +141,8 @@ async def fetch_post(session: aiohttp.ClientSession, link: str) -> Optional[Link
     if not url:
         return None
     html = await social.fetch_page(session, f"{url}/embed")
-    return parse_embed(html, url) if html else None
+    linked = parse_embed(html, url) if html else None
+    if linked:
+        return linked
+    html = await social.fetch_page(session, url)
+    return parse_page(html, url) if html else None
