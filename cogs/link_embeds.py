@@ -15,6 +15,8 @@ from core import instagram, social, threads
 MAX_LINKS = 3       # per message
 MAX_IMAGES = 4      # most Discord will group into one gallery
 MAX_VIDEOS = 4
+MAX_GALLERY = 10    # items in a Components V2 media gallery
+LAYOUT_TEXT = 3500  # Discord caps a layout at 4000 characters across all its text
 PARENT_CHARS = 300
 
 
@@ -38,29 +40,38 @@ def _clip(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
-def build_embeds(site: Site, linked: social.LinkedPost) -> list[discord.Embed]:
+def _description(linked: social.LinkedPost) -> str:
     post, parent = linked.post, linked.parent
-
     description = _escape(post.text)
     if parent:
         quoted = _clip(parent.text, PARENT_CHARS) or "(media only)"
         lines = [f"**Replying to @{_escape(parent.username)}**", *_escape(quoted).split("\n")]
         description = "\n".join(f"> {line}" for line in lines) + f"\n\n{description}"
+    return description
 
-    embed = discord.Embed(
-        url=linked.url,
-        description=_clip(description, 4096),
-        color=site.color,
-    )
-    name = f"@{post.username}" + (" ✅" if post.verified else "")
-    embed.set_author(name=name, url=linked.url, icon_url=post.avatar_url or None)
 
+def _author(post: social.Post) -> str:
+    return f"@{post.username}" + (" ✅" if post.verified else "")
+
+
+def _footer(site: Site, post: social.Post, shown_images: int) -> str:
     footer = [f"{icon} {count or 0}" for icon, count in zip(site.icons, post.counts)]
-    if len(post.images) > MAX_IMAGES:
-        footer.append(f"+{len(post.images) - MAX_IMAGES} more images")
+    if len(post.images) > shown_images:
+        footer.append(f"+{len(post.images) - shown_images} more images")
     if post.timestamp:
         footer.append(post.timestamp.split("·")[-1].strip())  # date only: time zone unknown
-    embed.set_footer(text=" · ".join([site.name, *footer]))
+    return " · ".join([site.name, *footer])
+
+
+def build_embeds(site: Site, linked: social.LinkedPost) -> list[discord.Embed]:
+    post = linked.post
+    embed = discord.Embed(
+        url=linked.url,
+        description=_clip(_description(linked), 4096),
+        color=site.color,
+    )
+    embed.set_author(name=_author(post), url=linked.url, icon_url=post.avatar_url or None)
+    embed.set_footer(text=_footer(site, post, MAX_IMAGES))
 
     embeds = [embed]
     if post.images:
@@ -69,6 +80,38 @@ def build_embeds(site: Site, linked: social.LinkedPost) -> list[discord.Embed]:
         for image in post.images[1:MAX_IMAGES]:
             embeds.append(discord.Embed(url=linked.url).set_image(url=image))
     return embeds
+
+
+def build_layout(site: Site, linked: social.LinkedPost, files: list[discord.File]) -> discord.ui.LayoutView:
+    """Components V2 card, used for video posts: unlike an embed it can hold a player."""
+    post = linked.post
+    card = discord.ui.Container(accent_colour=site.color)
+
+    header = discord.ui.TextDisplay(f"**[{_escape(_author(post))}]({linked.url})**")
+    if post.avatar_url:
+        card.add_item(discord.ui.Section(header, accessory=discord.ui.Thumbnail(post.avatar_url)))
+    else:
+        card.add_item(header)
+
+    description = _description(linked)
+    if description:
+        card.add_item(discord.ui.TextDisplay(_clip(description, LAYOUT_TEXT)))
+
+    missing = len(files) < len(post.videos)
+    videos = [f"attachment://{file.filename}" for file in files]
+    stills = post.images[:MAX_GALLERY - len(videos)]
+    media = stills + videos
+    if not media:
+        media = post.posters[:1]
+    if media:
+        card.add_item(discord.ui.MediaGallery(*[discord.MediaGalleryItem(url) for url in media]))
+    if missing:
+        card.add_item(discord.ui.TextDisplay(f"[Watch the video on {site.name}]({linked.url})"))
+
+    card.add_item(discord.ui.TextDisplay(f"-# {_footer(site, post, len(stills))}"))
+    view = discord.ui.LayoutView()
+    view.add_item(card)
+    return view
 
 
 class LinkEmbeds(commands.Cog):
@@ -105,12 +148,12 @@ class LinkEmbeds(commands.Cog):
         except (aiohttp.ClientError, asyncio.TimeoutError) as e:
             print(f"[embeds] Video download failed for {link}: {e}")
             files = []
-        embeds = build_embeds(site, linked)
-        if len(files) < len(linked.post.videos):
-            if not linked.post.images and not files and linked.post.posters:
-                embeds[0].set_image(url=linked.post.posters[0])
-            embeds[0].add_field(name="Video", value=f"[Watch on {site.name}]({linked.url})")
-        await message.reply(embeds=embeds, files=files, mention_author=False)
+        if linked.post.videos:
+            # Unlike embed text, layout text can ping, so mentions are switched off
+            await message.reply(view=build_layout(site, linked, files), files=files,
+                                allowed_mentions=discord.AllowedMentions.none())
+        else:
+            await message.reply(embeds=build_embeds(site, linked), mention_author=False)
         return True
 
     @commands.Cog.listener()
